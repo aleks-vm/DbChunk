@@ -23,7 +23,9 @@ async fn pg() -> PgSource {
             .expect("load fixtures");
     })
     .await;
-    PgSource::new(&database_url()).await.expect("create PgSource")
+    PgSource::new(&database_url())
+        .await
+        .expect("create PgSource")
 }
 
 fn t1() -> TableRef {
@@ -39,11 +41,7 @@ fn id_key() -> Vec<ColumnRef> {
 }
 
 fn all_value_cols() -> Vec<ColumnRef> {
-    vec![
-        "name".to_string(),
-        "amount".to_string(),
-        "f".to_string(),
-    ]
+    vec!["name".to_string(), "amount".to_string(), "f".to_string()]
 }
 
 #[tokio::test]
@@ -56,7 +54,10 @@ async fn count_t1_is_10000() {
 #[tokio::test]
 async fn count_with_range() {
     let src = pg().await;
-    let range = KeyRange::new(dbchunk::diff::KeyValue::Int(1), dbchunk::diff::KeyValue::Int(101));
+    let range = KeyRange::new(
+        dbchunk::diff::KeyValue::Int(1),
+        dbchunk::diff::KeyValue::Int(101),
+    );
     let count = src.count(&t1(), Some(&range), &id_key()).await.unwrap();
     assert_eq!(count, 100);
 }
@@ -103,7 +104,10 @@ async fn stream_range_batches_of_1000() {
 #[tokio::test]
 async fn hash_is_deterministic() {
     let src = pg().await;
-    let range = KeyRange::new(dbchunk::diff::KeyValue::Int(1), dbchunk::diff::KeyValue::Int(101));
+    let range = KeyRange::new(
+        dbchunk::diff::KeyValue::Int(1),
+        dbchunk::diff::KeyValue::Int(101),
+    );
     let h1 = src
         .hash(&t1(), Some(&range), &id_key(), &all_value_cols())
         .await

@@ -55,7 +55,9 @@ pub fn canonical_json(value: &Json) -> String {
 /// Parse a JSON string and canonicalize it; returns the input unchanged if it
 /// is not valid JSON.
 pub fn canonical_json_str(s: &str) -> Option<String> {
-    serde_json::from_str::<Json>(s).ok().map(|v| canonical_json(&v))
+    serde_json::from_str::<Json>(s)
+        .ok()
+        .map(|v| canonical_json(&v))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -110,7 +112,11 @@ impl TypeNormalizer {
                     DiffResult::Equal
                 } else {
                     DiffResult::Different {
-                        explanation: format!("binary values differ ({} vs {} bytes)", a.len(), b.len()),
+                        explanation: format!(
+                            "binary values differ ({} vs {} bytes)",
+                            a.len(),
+                            b.len()
+                        ),
                     }
                 }
             }
@@ -172,12 +178,8 @@ impl TypeNormalizer {
                     }
                 }
             }
-            (Value::Json(a), Value::String(b)) => {
-                compare_json_with_str(a, b, tolerance)
-            }
-            (Value::String(a), Value::Json(b)) => {
-                compare_json_with_str(b, a, tolerance)
-            }
+            (Value::Json(a), Value::String(b)) => compare_json_with_str(a, b, tolerance),
+            (Value::String(a), Value::Json(b)) => compare_json_with_str(b, a, tolerance),
             // Numeric cross-type comparisons.
             (a, b) if is_numeric(a) && is_numeric(b) => compare_numeric(a, b, tolerance),
             // Attempt string coercion towards the other side's type.
@@ -252,16 +254,12 @@ fn compare_numeric(a: &Value, b: &Value, tolerance: &Tolerance) -> DiffResult {
         (Value::Int(x), Value::Decimal(y)) => {
             compare_decimals(Decimal::from(*x), *y, tolerance.decimal_scale)
         }
-        (Value::Decimal(x), Value::Float(y)) => compare_floats(
-            x.to_f64().unwrap_or(f64::NAN),
-            *y,
-            tolerance,
-        ),
-        (Value::Float(x), Value::Decimal(y)) => compare_floats(
-            *x,
-            y.to_f64().unwrap_or(f64::NAN),
-            tolerance,
-        ),
+        (Value::Decimal(x), Value::Float(y)) => {
+            compare_floats(x.to_f64().unwrap_or(f64::NAN), *y, tolerance)
+        }
+        (Value::Float(x), Value::Decimal(y)) => {
+            compare_floats(*x, y.to_f64().unwrap_or(f64::NAN), tolerance)
+        }
         (Value::Float(x), Value::Float(y)) => compare_floats(*x, *y, tolerance),
         (Value::Float(x), Value::Int(y)) => compare_floats(*x, *y as f64, tolerance),
         (Value::Int(x), Value::Float(y)) => compare_floats(*x as f64, *y, tolerance),
@@ -284,7 +282,10 @@ fn compare_decimals(a: Decimal, b: Decimal, scale: u32) -> DiffResult {
         let rel = if max_abs.is_zero() {
             String::new()
         } else {
-            format!(" ({}%)", ((diff / max_abs) * Decimal::from(100)).round_dp(4))
+            format!(
+                " ({}%)",
+                ((diff / max_abs) * Decimal::from(100)).round_dp(4)
+            )
         };
         DiffResult::Different {
             explanation: format!(
@@ -316,7 +317,12 @@ fn compare_floats(a: f64, b: f64, tolerance: &Tolerance) -> DiffResult {
     }
 }
 
-fn coerce_and_compare(s: &str, other: &Value, tolerance: &Tolerance, string_on_left: bool) -> DiffResult {
+fn coerce_and_compare(
+    s: &str,
+    other: &Value,
+    tolerance: &Tolerance,
+    string_on_left: bool,
+) -> DiffResult {
     let coerced = match other {
         Value::Int(_) => s.trim().parse::<i64>().ok().map(Value::Int),
         Value::Float(_) => s.trim().parse::<f64>().ok().map(Value::Float),
@@ -366,7 +372,10 @@ mod tests {
 
     #[test]
     fn int_exact() {
-        assert_eq!(norm().compare(&Value::Int(1), &Value::Int(1)), DiffResult::Equal);
+        assert_eq!(
+            norm().compare(&Value::Int(1), &Value::Int(1)),
+            DiffResult::Equal
+        );
         assert!(matches!(
             norm().compare(&Value::Int(1), &Value::Int(2)),
             DiffResult::Different { .. }
@@ -418,7 +427,10 @@ mod tests {
     fn string_trim() {
         let a = Value::String(" abc ".into());
         let b = Value::String("abc".into());
-        assert!(matches!(norm().compare(&a, &b), DiffResult::Different { .. }));
+        assert!(matches!(
+            norm().compare(&a, &b),
+            DiffResult::Different { .. }
+        ));
         let t = Tolerance {
             string_trim: true,
             ..Default::default()
@@ -428,7 +440,10 @@ mod tests {
 
     #[test]
     fn null_semantics() {
-        assert_eq!(norm().compare(&Value::Null, &Value::Null), DiffResult::Equal);
+        assert_eq!(
+            norm().compare(&Value::Null, &Value::Null),
+            DiffResult::Equal
+        );
         assert!(matches!(
             norm().compare(&Value::Null, &Value::Int(0)),
             DiffResult::Different { .. }
@@ -442,7 +457,10 @@ mod tests {
             null_equals_empty: true,
             ..Default::default()
         };
-        assert_eq!(TypeNormalizer::compare_with(&Value::Null, &empty, &t), DiffResult::Equal);
+        assert_eq!(
+            TypeNormalizer::compare_with(&Value::Null, &empty, &t),
+            DiffResult::Equal
+        );
     }
 
     #[test]
@@ -466,7 +484,12 @@ mod tests {
     #[test]
     fn naive_vs_aware_is_type_mismatch() {
         let aware = Value::Timestamp(Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap());
-        let naive = Value::NaiveTimestamp(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap());
+        let naive = Value::NaiveTimestamp(
+            NaiveDate::from_ymd_opt(2024, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap(),
+        );
         assert!(matches!(
             norm().compare(&aware, &naive),
             DiffResult::TypeMismatch { .. }
@@ -478,11 +501,17 @@ mod tests {
         let d1 = Value::Date(NaiveDate::from_ymd_opt(2024, 5, 1).unwrap());
         let d2 = Value::Date(NaiveDate::from_ymd_opt(2024, 5, 2).unwrap());
         assert_eq!(norm().compare(&d1, &d1.clone()), DiffResult::Equal);
-        assert!(matches!(norm().compare(&d1, &d2), DiffResult::Different { .. }));
+        assert!(matches!(
+            norm().compare(&d1, &d2),
+            DiffResult::Different { .. }
+        ));
         let t1 = Value::Time(NaiveTime::from_hms_opt(1, 2, 3).unwrap());
         let t2 = Value::Time(NaiveTime::from_hms_opt(1, 2, 4).unwrap());
         assert_eq!(norm().compare(&t1, &t1.clone()), DiffResult::Equal);
-        assert!(matches!(norm().compare(&t1, &t2), DiffResult::Different { .. }));
+        assert!(matches!(
+            norm().compare(&t1, &t2),
+            DiffResult::Different { .. }
+        ));
     }
 
     #[test]
@@ -517,7 +546,10 @@ mod tests {
     #[test]
     fn type_mismatch_reported() {
         assert!(matches!(
-            norm().compare(&Value::Bool(true), &Value::Date(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())),
+            norm().compare(
+                &Value::Bool(true),
+                &Value::Date(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
+            ),
             DiffResult::TypeMismatch { .. }
         ));
     }

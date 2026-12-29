@@ -26,6 +26,18 @@ impl Writer {
         }
     }
 
+    /// Open for appending (used by resume).
+    pub fn append(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        Ok(Self {
+            writer: BufWriter::new(file),
+            written: 0,
+        })
+    }
+
     pub fn write_record(&mut self, record: &DiffRecord) -> anyhow::Result<()> {
         serde_json::to_writer(&mut self.writer, record)?;
         self.writer.write_all(b"\n")?;

@@ -56,3 +56,16 @@ CREATE TABLE t4 (
 );
 INSERT INTO t4 (id, v) VALUES
     (1, 'a'), (2, 'b'), (5, 'dup-a'), (5, 'dup-b'), (6, 'c');
+
+-- Additional fixtures for partitioning and fast-mode tests.
+DROP TABLE IF EXISTS str_keys;
+CREATE TABLE str_keys (k text NOT NULL PRIMARY KEY);
+INSERT INTO str_keys (k) VALUES ('B'), ('a'), ('A'), ('b'), ('z'), ('Z');
+
+DROP TABLE IF EXISTS skew_ids;
+CREATE TABLE skew_ids (id integer NOT NULL);
+INSERT INTO skew_ids SELECT g FROM generate_series(1, 100) AS g;
+INSERT INTO skew_ids SELECT g FROM generate_series(100000, 109899) AS g;
+
+DROP TABLE IF EXISTS t_ident;
+CREATE TABLE t_ident AS SELECT * FROM t1;

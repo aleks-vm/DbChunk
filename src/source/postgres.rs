@@ -44,7 +44,7 @@ impl PgSource {
         }
     }
 
-    fn resolve_schema<'a>(table: &'a TableRef) -> Option<&'a str> {
+    fn resolve_schema(table: &TableRef) -> Option<&str> {
         table.schema.as_deref()
     }
 }
@@ -200,10 +200,26 @@ fn decode_pg_value(row: &PgRow, idx: usize, data_type: &str) -> Result<Value, So
 fn select_expr(data_type: &str, col: &str) -> String {
     let q = qi(col);
     match data_type {
-        "smallint" | "integer" | "bigint" | "real" | "double precision" | "numeric"
-        | "decimal" | "boolean" | "text" | "character varying" | "character" | "char"
-        | "bpchar" | "citext" | "name" | "timestamp with time zone"
-        | "timestamp without time zone" | "date" | "time without time zone" | "bytea" => q,
+        "smallint"
+        | "integer"
+        | "bigint"
+        | "real"
+        | "double precision"
+        | "numeric"
+        | "decimal"
+        | "boolean"
+        | "text"
+        | "character varying"
+        | "character"
+        | "char"
+        | "bpchar"
+        | "citext"
+        | "name"
+        | "timestamp with time zone"
+        | "timestamp without time zone"
+        | "date"
+        | "time without time zone"
+        | "bytea" => q,
         _ => format!("{q}::text"),
     }
 }
@@ -211,10 +227,26 @@ fn select_expr(data_type: &str, col: &str) -> String {
 fn decode_kind(data_type: &str) -> &str {
     match data_type {
         "json" | "jsonb" => "json",
-        "smallint" | "integer" | "bigint" | "real" | "double precision" | "numeric"
-        | "decimal" | "boolean" | "text" | "character varying" | "character" | "char"
-        | "bpchar" | "citext" | "name" | "timestamp with time zone"
-        | "timestamp without time zone" | "date" | "time without time zone" | "bytea" => data_type,
+        "smallint"
+        | "integer"
+        | "bigint"
+        | "real"
+        | "double precision"
+        | "numeric"
+        | "decimal"
+        | "boolean"
+        | "text"
+        | "character varying"
+        | "character"
+        | "char"
+        | "bpchar"
+        | "citext"
+        | "name"
+        | "timestamp with time zone"
+        | "timestamp without time zone"
+        | "date"
+        | "time without time zone"
+        | "bytea" => data_type,
         _ => "fallback_text",
     }
 }
@@ -273,7 +305,10 @@ impl Source for PgSource {
             .map(|r| r.try_get::<String, _>("column_name"))
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(TableMeta { columns, primary_key })
+        Ok(TableMeta {
+            columns,
+            primary_key,
+        })
     }
 
     async fn count(
@@ -287,7 +322,10 @@ impl Source for PgSource {
             Some(r) => range_predicate(&meta, key, r, 1)?,
             None => (String::new(), Vec::new()),
         };
-        let sql = format!("SELECT COUNT(*)::bigint FROM {}{where_sql}", Self::table_sql(table));
+        let sql = format!(
+            "SELECT COUNT(*)::bigint FROM {}{where_sql}",
+            Self::table_sql(table)
+        );
         let mut query = sqlx::query_scalar::<_, i64>(&sql);
         for b in binds {
             query = match b {
@@ -332,6 +370,53 @@ impl Source for PgSource {
                 table.table
             ))),
         }
+    }
+
+    async fn quantiles(
+        &self,
+        table: &TableRef,
+        key: &[ColumnRef],
+        buckets: usize,
+    ) -> Result<Vec<KeyValue>, SourceError> {
+        let meta = self.metadata(table).await?;
+        let key_col = key
+            .first()
+            .ok_or_else(|| SourceError::Config("key must not be empty".into()))?;
+        if buckets < 2 {
+            return Ok(Vec::new());
+        }
+        let data_type = meta
+            .column_type(key_col)
+            .ok_or_else(|| SourceError::Config(format!("key column {key_col:?} not found")))?
+            .to_string();
+        let expr = collate_expr(&meta, key_col);
+        let sql = format!(
+            "WITH ranked AS ( \
+                SELECT {expr} AS k, NTILE($1) OVER (ORDER BY {expr}) AS bucket \
+                FROM {} WHERE {} IS NOT NULL \
+             ) \
+             SELECT bucket::int AS bucket, MIN(k)::text AS min_k \
+             FROM ranked GROUP BY bucket ORDER BY bucket",
+            Self::table_sql(table),
+            qi(key_col)
+        );
+        let rows = sqlx::query(&sql)
+            .bind(buckets as i32)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut boundaries = Vec::new();
+        for row in rows {
+            let bucket: i32 = row.try_get("bucket")?;
+            let min_k: Option<String> = row.try_get("min_k")?;
+            if bucket >= 2 {
+                if let Some(s) = min_k {
+                    boundaries.push(parse_key_text(&data_type, &s)?);
+                }
+            }
+        }
+        boundaries.sort();
+        boundaries.dedup();
+        Ok(boundaries)
     }
 
     async fn hash(
@@ -436,7 +521,10 @@ impl Source for PgSource {
             "SELECT {select_list} FROM {}{where_sql} ORDER BY {order_list}",
             Self::table_sql(table)
         );
-        let decode_kinds: Vec<String> = data_types.iter().map(|dt| decode_kind(dt).to_string()).collect();
+        let decode_kinds: Vec<String> = data_types
+            .iter()
+            .map(|dt| decode_kind(dt).to_string())
+            .collect();
         let pool = self.pool.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<RecordBatch, SourceError>>(4);
         tokio::spawn(async move {
@@ -458,7 +546,9 @@ impl Source for PgSource {
                                     .and_then(|s| match s {
                                         Some(s) => serde_json::from_str::<serde_json::Value>(&s)
                                             .map(Value::Json)
-                                            .map_err(|e| SourceError::Codec(format!("invalid json: {e}"))),
+                                            .map_err(|e| {
+                                                SourceError::Codec(format!("invalid json: {e}"))
+                                            }),
                                         None => Ok(Value::Null),
                                     }),
                                 "fallback_text" => row

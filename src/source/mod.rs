@@ -115,6 +115,8 @@ pub enum SourceError {
     Codec(String),
     #[error("hash function unsupported: {0}")]
     HashUnsupported(String),
+    #[error("io error: {0}")]
+    Io(String),
 }
 
 #[async_trait]
@@ -133,6 +135,20 @@ pub trait Source: Send + Sync {
         table: &TableRef,
         key: &[ColumnRef],
     ) -> Result<(KeyValue, KeyValue), SourceError>;
+
+    /// Return `buckets - 1` quantile boundary values (minimum value of each
+    /// bucket after the first), used by the partitioner to rebalance skew.
+    async fn quantiles(
+        &self,
+        table: &TableRef,
+        key: &[ColumnRef],
+        buckets: usize,
+    ) -> Result<Vec<KeyValue>, SourceError> {
+        let _ = (table, key, buckets);
+        Err(SourceError::Unsupported(
+            "quantiles are not supported by this source".to_string(),
+        ))
+    }
 
     async fn hash(
         &self,

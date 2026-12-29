@@ -213,10 +213,7 @@ where
     }
 }
 
-async fn send_record(
-    tx: &mpsc::Sender<Result<DiffRecord, SourceError>>,
-    rec: DiffRecord,
-) -> bool {
+async fn send_record(tx: &mpsc::Sender<Result<DiffRecord, SourceError>>, rec: DiffRecord) -> bool {
     tx.send(Ok(rec)).await.is_ok()
 }
 
@@ -539,7 +536,9 @@ mod tests {
         c
     }
 
-    fn stream_of(batches: Vec<RecordBatch>) -> impl Stream<Item = Result<RecordBatch, SourceError>> {
+    fn stream_of(
+        batches: Vec<RecordBatch>,
+    ) -> impl Stream<Item = Result<RecordBatch, SourceError>> {
         stream::iter(batches.into_iter().map(Ok))
     }
 
@@ -620,10 +619,22 @@ mod tests {
     #[tokio::test]
     async fn merge_join_multiple_batches() {
         let left_rows: Vec<_> = (1..=10)
-            .map(|i| vec![Value::Int(i), Value::String(format!("n{i}")), Value::Float(1.0)])
+            .map(|i| {
+                vec![
+                    Value::Int(i),
+                    Value::String(format!("n{i}")),
+                    Value::Float(1.0),
+                ]
+            })
             .collect();
         let right_rows: Vec<_> = (1..=10)
-            .map(|i| vec![Value::Int(i), Value::String(format!("n{i}")), Value::Float(1.0)])
+            .map(|i| {
+                vec![
+                    Value::Int(i),
+                    Value::String(format!("n{i}")),
+                    Value::Float(1.0),
+                ]
+            })
             .collect();
         let left_batches: Vec<_> = left_rows.chunks(3).map(|c| batch(c.to_vec())).collect();
         let right_batches: Vec<_> = right_rows.chunks(4).map(|c| batch(c.to_vec())).collect();
@@ -634,12 +645,28 @@ mod tests {
     #[tokio::test]
     async fn merge_join_duplicate_group_mismatch() {
         let left = vec![batch(vec![
-            vec![Value::Int(5), Value::String("dup-a".into()), Value::Float(1.0)],
-            vec![Value::Int(5), Value::String("dup-b".into()), Value::Float(1.0)],
+            vec![
+                Value::Int(5),
+                Value::String("dup-a".into()),
+                Value::Float(1.0),
+            ],
+            vec![
+                Value::Int(5),
+                Value::String("dup-b".into()),
+                Value::Float(1.0),
+            ],
         ])];
         let right = vec![batch(vec![
-            vec![Value::Int(5), Value::String("dup-a".into()), Value::Float(1.0)],
-            vec![Value::Int(5), Value::String("dup-c".into()), Value::Float(1.0)],
+            vec![
+                Value::Int(5),
+                Value::String("dup-a".into()),
+                Value::Float(1.0),
+            ],
+            vec![
+                Value::Int(5),
+                Value::String("dup-c".into()),
+                Value::Float(1.0),
+            ],
         ])];
         let diffs = collect(left, right, cfg(100)).await;
         assert_eq!(diffs.len(), 2);
@@ -677,22 +704,9 @@ mod tests {
     #[tokio::test]
     async fn merge_join_type_mismatch() {
         let names = vec!["id".to_string(), "v".to_string()];
-        let left = batch_from_rows(
-            &names,
-            &[vec![Value::Int(1), Value::Int(10)]],
-        )
-        .unwrap();
-        let right = batch_from_rows(
-            &names,
-            &[vec![Value::Int(1), Value::Bool(true)]],
-        )
-        .unwrap();
-        let c = MergeJoinConfig::new(
-            0,
-            vec!["id".into()],
-            vec!["v".into()],
-            Tolerance::default(),
-        );
+        let left = batch_from_rows(&names, &[vec![Value::Int(1), Value::Int(10)]]).unwrap();
+        let right = batch_from_rows(&names, &[vec![Value::Int(1), Value::Bool(true)]]).unwrap();
+        let c = MergeJoinConfig::new(0, vec!["id".into()], vec!["v".into()], Tolerance::default());
         let diffs = collect(vec![left], vec![right], c).await;
         assert_eq!(diffs.len(), 1);
         assert_eq!(diffs[0].diff_type, DiffType::TypeMismatch);
