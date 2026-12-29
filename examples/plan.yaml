@@ -1,0 +1,34 @@
+# Example dbchunk comparison plan.
+source:
+  dsn: postgres://postgres:pg@localhost:5432/postgres
+  schema: public
+  table: t1
+
+target:
+  dsn: postgres://postgres:pg@localhost:5432/postgres
+  schema: public
+  table: t2
+
+key: [id]
+columns: "*"
+
+# fast | strict | precheck
+mode: strict
+
+tolerances:
+  float_abs: 1e-6
+  float_rel: 1e-9
+  decimal_scale: 6
+  timestamp_tz: UTC
+  string_trim: false
+  null_equals_empty: false
+
+partitioning:
+  strategy: auto
+  count: 4
+  boundaries: []
+
+batch_size: 5000
+parallelism: 4
+max_group_size: 10000
+allow_null_key: false
