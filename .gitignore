@@ -1,0 +1,30 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Tauri
+/src-tauri/target/
+/src-tauri/gen/
+
+# Build / artifacts
+/dist/
+/build/
+*.log
+
+# Reports / checkpoints
+*.jsonl
+report.*
+checkpoint.json
+checkpoint-dir/
+
+# Environment / credentials
+.env
+.env.*
+*.pem
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
