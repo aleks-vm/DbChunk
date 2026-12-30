@@ -72,6 +72,53 @@ cargo build --release
 ./target/release/dbchunk precheck --config plan.yaml
 ```
 
+## 50M-row verification (PostgreSQL 16.16)
+
+Setup: two tables with `id bigint PRIMARY KEY`, `name text`,
+`amount numeric(12,2)`, `payload text`; 50,000,000 and 49,999,510 rows
+(5,511 / 5,516 MB). Generated with `generate_series(1, 50000000)`;
+50,000 rows changed (`id % 1000 = 7`), 500 missing on the right
+(`id % 100000 = 0`), 10 missing on the left. Host: 8 logical CPUs, 14 GB RAM,
+DB in local Docker. Expected result: **50,510 diff records**.
+
+Plan: `mode: strict`, 32 auto partitions, `batch_size: 10000`,
+`parallelism: 8`, `aggregate_timeout_ms: 300000`.
+
+| Run | Result | Wall time | Peak RSS |
+| --- | --- | ---: | ---: |
+| `strict`, differing tables | 50,510 diffs (32/32 partitions) | 76 s (first run 101 s) | 225 MiB |
+| `fast`, identical copy | 0 diffs, 32/32 partitions skipped by hash | 74 s | 7.4 MiB |
+| `precheck`, identical copy | `match` | 40 s | 7.7 MiB |
+| `precheck`, differing tables | `mismatch` | 32 s | 7.6 MiB |
+
+First-run/warm-run values share the same tables; OS page cache was not
+dropped. `fast` and `precheck` memory stays flat because no rows are streamed.
+
+### Head-to-head with archived data-diff
+
+`datafold/data-diff` v0.11.2 (Python 3.11, archived 2024-05-17), run on the
+same 50M tables and host:
+
+```bash
+data-diff postgresql://postgres:pg@localhost:5432/postgres big_src big_dst \
+  -k id -c '%' --no-tracking --json [--threads 8] [--algorithm hashdiff]
+```
+
+| Tool / configuration | Wall time | Peak RSS |
+| --- | ---: | ---: |
+| DbChunk `strict`, 8 workers | 76 s (first 101 s) | 225 MiB |
+| data-diff `joindiff`, default `--threads 1` | 137 s | 161 MiB |
+| data-diff `joindiff`, `--threads 8` | 61 s (first 74 s) | 167 MiB |
+| data-diff `hashdiff` | 902 s | 249 MiB |
+
+Both produced the same 50,510 affected rows (data-diff JSON emits two lines per
+updated row: 100,510 lines). `data-diff` compares exact values (no tolerances),
+does full outer joins server-side for `joindiff`, and is unmaintained; DbChunk
+currently supports only PostgreSQL and MySQL/MariaDB. With default data-diff
+settings DbChunk is ~1.8× faster; with `--threads 8` data-diff `joindiff` is
+~20% faster than DbChunk `strict`. DbChunk `fast`/`precheck` use 7–8 MiB RSS
+and `precheck`/`fast` skip identical partitions entirely.
+
 ## Memory
 
 - Per worker: one `RecordBatch` from each side plus a buffer of at most

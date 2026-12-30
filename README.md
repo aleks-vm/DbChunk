@@ -33,6 +33,9 @@ and plan.
   credentials never appear in logs, errors, reports or MCP responses.
 - **Single static-ish binary**: no Python/Node runtime required; only Rust
   (stable) to build.
+- **Verified at 50M rows**: strict 50M-row comparison in 76 s / ~225 MiB RSS;
+  identical 50M tables skipped in `fast` with ~7.4 MiB RSS
+  ([BENCHMARKS.md](BENCHMARKS.md)).
 
 ## Requirements
 
@@ -299,8 +302,8 @@ the Docker build and compose config validation. Pushing a `v*` tag triggers
 `.github/workflows/release.yml`, which builds and publishes the release binary
 with SHA-256 checksums.
 
-See [BENCHMARKS.md](BENCHMARKS.md) for Criterion micro-benchmarks and
-end-to-end CLI measurements.
+See [BENCHMARKS.md](BENCHMARKS.md) for Criterion micro-benchmarks, end-to-end
+CLI measurements, 50M-row verification and the data-diff comparison.
 
 ## Repository layout
 
