@@ -282,7 +282,7 @@ pub async fn run_with_plan(
             }
             cp
         }
-        None => Checkpoint::new(job_id, plan_hash, &partitions),
+        None => Checkpoint::new(job_id, plan_hash.clone(), &partitions),
     };
 
     let append = cp_path.is_some() && output.exists() && output.metadata()?.len() > 0;
@@ -300,13 +300,29 @@ pub async fn run_with_plan(
     }
 
     let progress = if append {
-        Progress::from_checkpoint(&checkpoint)
+        let mut p = Progress::from_checkpoint(&checkpoint);
+        // Rebuild the per-type/per-column diff breakdown from the retained
+        // output of finished partitions (the checkpoint only stores counts).
+        p.diffs_total = 0;
+        p.diffs_by_type.clear();
+        p.diffs_by_column.clear();
+        p.diff_by_partition.clear();
+        if let Ok(content) = std::fs::read_to_string(output) {
+            for line in content.lines().filter(|l| !l.trim().is_empty()) {
+                if let Ok(rec) = serde_json::from_str::<DiffRecord>(line) {
+                    p.record_diff(&rec);
+                }
+            }
+        }
+        p
     } else {
         Progress::new(checkpoint.partitions.len())
     };
     let progress = Arc::new(Mutex::new(progress));
     {
         let mut p = progress.lock().await;
+        p.job_id = Some(job_id);
+        p.plan_hash = Some(plan_hash.clone());
         for warning in &prepared.warnings {
             p.add_warning(warning.clone());
         }

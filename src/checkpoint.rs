@@ -29,6 +29,8 @@ pub struct PartitionState {
     pub status: PartitionStatus,
     #[serde(default)]
     pub diffs: u64,
+    #[serde(default)]
+    pub matched: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_key: Option<KeyValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +48,7 @@ impl PartitionState {
             inclusive_to: partition.inclusive_to,
             status: PartitionStatus::Pending,
             diffs: 0,
+            matched: 0,
             last_key: None,
             error: None,
             skipped: false,
@@ -97,9 +100,20 @@ impl Checkpoint {
     }
 
     pub fn mark_done(&mut self, id: u32, diffs: u64, last_key: Option<KeyValue>) {
+        self.mark_done_full(id, diffs, 0, last_key);
+    }
+
+    pub fn mark_done_full(
+        &mut self,
+        id: u32,
+        diffs: u64,
+        matched: u64,
+        last_key: Option<KeyValue>,
+    ) {
         if let Some(p) = self.partition_mut(id) {
             p.status = PartitionStatus::Done;
             p.diffs = diffs;
+            p.matched = matched;
             p.last_key = last_key;
             p.error = None;
         }

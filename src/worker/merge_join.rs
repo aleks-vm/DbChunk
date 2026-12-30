@@ -2,6 +2,8 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use futures::stream::{BoxStream, Stream};
@@ -15,6 +17,33 @@ use crate::normalize::{DiffResult, TypeNormalizer};
 use crate::plan::Tolerance;
 use crate::source::SourceError;
 
+/// Row-level counters collected during a merge-join attempt.
+#[derive(Debug, Default)]
+pub struct MergeStats {
+    pub matched_rows: AtomicU64,
+    pub changed_rows: AtomicU64,
+    pub missing_right: AtomicU64,
+    pub missing_left: AtomicU64,
+}
+
+impl MergeStats {
+    pub fn matched_rows(&self) -> u64 {
+        self.matched_rows.load(Ordering::Relaxed)
+    }
+
+    pub fn changed_rows(&self) -> u64 {
+        self.changed_rows.load(Ordering::Relaxed)
+    }
+
+    pub fn missing_right(&self) -> u64 {
+        self.missing_right.load(Ordering::Relaxed)
+    }
+
+    pub fn missing_left(&self) -> u64 {
+        self.missing_left.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MergeJoinConfig {
     pub partition_id: u32,
@@ -24,6 +53,7 @@ pub struct MergeJoinConfig {
     pub max_group_size: usize,
     pub start_row_index: u64,
     pub channel_capacity: usize,
+    pub stats: Option<Arc<MergeStats>>,
 }
 
 impl MergeJoinConfig {
@@ -41,6 +71,7 @@ impl MergeJoinConfig {
             max_group_size: 10000,
             start_row_index: 0,
             channel_capacity: 256,
+            stats: None,
         }
     }
 }
@@ -230,6 +261,7 @@ where
     let nkeys = cfg.key_columns.len();
     let ncompare = cfg.compare_columns.len();
     let normalizer = TypeNormalizer::new(cfg.tolerance.clone());
+    let stats = cfg.stats.clone();
     let mut left_cur = BatchCursor::new(Box::pin(left), nkeys, ncompare);
     let mut right_cur = BatchCursor::new(Box::pin(right), nkeys, ncompare);
 
@@ -277,6 +309,9 @@ where
         match (left_row.take(), right_row.take()) {
             (None, None) => break,
             (Some(l), None) => {
+                if let Some(st) = &stats {
+                    st.missing_right.fetch_add(1, Ordering::Relaxed);
+                }
                 let rec = make_missing(&l, DiffType::MissingRight, next_row_index);
                 next_row_index += 1;
                 if !send_record(&tx, rec).await {
@@ -289,6 +324,9 @@ where
                 };
             }
             (None, Some(r)) => {
+                if let Some(st) = &stats {
+                    st.missing_left.fetch_add(1, Ordering::Relaxed);
+                }
                 let rec = make_missing(&r, DiffType::MissingLeft, next_row_index);
                 next_row_index += 1;
                 if !send_record(&tx, rec).await {
@@ -302,6 +340,9 @@ where
             }
             (Some(l), Some(r)) => match l.key.cmp(&r.key) {
                 std::cmp::Ordering::Less => {
+                    if let Some(st) = &stats {
+                        st.missing_right.fetch_add(1, Ordering::Relaxed);
+                    }
                     let rec = make_missing(&l, DiffType::MissingRight, next_row_index);
                     next_row_index += 1;
                     if !send_record(&tx, rec).await {
@@ -315,6 +356,9 @@ where
                     right_row = Some(r);
                 }
                 std::cmp::Ordering::Greater => {
+                    if let Some(st) = &stats {
+                        st.missing_left.fetch_add(1, Ordering::Relaxed);
+                    }
                     let rec = make_missing(&r, DiffType::MissingLeft, next_row_index);
                     next_row_index += 1;
                     if !send_record(&tx, rec).await {
@@ -340,6 +384,14 @@ where
                         let lhash = group_hash(&mut lgroup);
                         let rhash = group_hash(&mut rgroup);
                         let matched = lgroup.count == rgroup.count && lhash == rhash;
+                        if let Some(st) = &stats {
+                            if matched {
+                                st.matched_rows.fetch_add(lgroup.count, Ordering::Relaxed);
+                            } else {
+                                st.changed_rows
+                                    .fetch_add(lgroup.count.max(rgroup.count), Ordering::Relaxed);
+                            }
+                        }
                         let explanation = if matched {
                             format!(
                                 "duplicate key group ({} rows vs {} rows) exceeds max_group_size {}; \
@@ -378,6 +430,7 @@ where
                     if lgroup.rows.len() == 1 && rgroup.rows.len() == 1 {
                         let lrow = &lgroup.rows[0];
                         let rrow = &rgroup.rows[0];
+                        let mut any_diff = false;
                         for i in 0..ncompare {
                             let lv = &lrow.values[i];
                             let rv = &rrow.values[i];
@@ -385,9 +438,11 @@ where
                             let (diff_type, explanation) = match res {
                                 DiffResult::Equal => continue,
                                 DiffResult::Different { explanation } => {
+                                    any_diff = true;
                                     (DiffType::Changed, explanation)
                                 }
                                 DiffResult::TypeMismatch { explanation } => {
+                                    any_diff = true;
                                     (DiffType::TypeMismatch, explanation)
                                 }
                             };
@@ -407,6 +462,13 @@ where
                                 return Ok(());
                             }
                         }
+                        if let Some(st) = &stats {
+                            if any_diff {
+                                st.changed_rows.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                st.matched_rows.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     } else {
                         // Duplicate key groups: compare multisets row by row.
                         let mut lrows: Vec<(String, Row)> = lgroup
@@ -422,6 +484,8 @@ where
                         lrows.sort_by(|a, b| a.0.cmp(&b.0));
                         rrows.sort_by(|a, b| a.0.cmp(&b.0));
                         let (mut i, mut j) = (0usize, 0usize);
+                        let mut matched_count = 0u64;
+                        let mut changed_count = 0u64;
                         while i < lrows.len() || j < rrows.len() {
                             let cmp = match (lrows.get(i), rrows.get(j)) {
                                 (Some(a), Some(b)) => a.0.cmp(&b.0),
@@ -431,10 +495,12 @@ where
                             };
                             match cmp {
                                 std::cmp::Ordering::Equal => {
+                                    matched_count += 1;
                                     i += 1;
                                     j += 1;
                                 }
                                 std::cmp::Ordering::Less => {
+                                    changed_count += 1;
                                     let (_, row) = &lrows[i];
                                     let rec = DiffRecord {
                                         partition_id: cfg.partition_id,
@@ -459,6 +525,7 @@ where
                                     i += 1;
                                 }
                                 std::cmp::Ordering::Greater => {
+                                    changed_count += 1;
                                     let (_, row) = &rrows[j];
                                     let rec = DiffRecord {
                                         partition_id: cfg.partition_id,
@@ -483,6 +550,10 @@ where
                                     j += 1;
                                 }
                             }
+                        }
+                        if let Some(st) = &stats {
+                            st.matched_rows.fetch_add(matched_count, Ordering::Relaxed);
+                            st.changed_rows.fetch_add(changed_count, Ordering::Relaxed);
                         }
                     }
                 }

@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use dbchunk::engine;
+use dbchunk::output::report::{Report, ReportFormat};
 use dbchunk::plan::Mode;
 use dbchunk::worker::hash_filter::HashResult;
 
@@ -30,6 +31,8 @@ enum Commands {
         #[arg(long)]
         report: Option<PathBuf>,
         #[arg(long)]
+        report_format: Option<String>,
+        #[arg(long)]
         checkpoint_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 1024)]
         channel_capacity: usize,
@@ -49,6 +52,8 @@ enum Commands {
         output: Option<PathBuf>,
         #[arg(long)]
         report: Option<PathBuf>,
+        #[arg(long)]
+        report_format: Option<String>,
         #[arg(long, default_value_t = 1024)]
         channel_capacity: usize,
     },
@@ -65,7 +70,9 @@ pub fn init_tracing() {
     let json = std::env::var("DBCHUNK_LOG_FORMAT")
         .map(|v| v.eq_ignore_ascii_case("json"))
         .unwrap_or(!cfg!(debug_assertions));
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr);
     if json {
         builder.json().init();
     } else {
@@ -73,23 +80,17 @@ pub fn init_tracing() {
     }
 }
 
-fn write_report_stub(
+fn write_report(
     report: Option<&Path>,
     outcome: &engine::JobOutcome,
-    plan_hash: &str,
+    explicit_format: Option<&str>,
 ) -> Result<()> {
     let Some(report_path) = report else {
         return Ok(());
     };
-    let summary = serde_json::json!({
-        "job_id": outcome.job_id.to_string(),
-        "plan_hash": plan_hash,
-        "diffs": outcome.progress.diffs_total,
-        "done": outcome.progress.done,
-        "skipped": outcome.progress.skipped,
-        "failed": outcome.progress.failed,
-    });
-    std::fs::write(report_path, serde_json::to_vec_pretty(&summary)?)?;
+    let format = ReportFormat::resolve(report_path, explicit_format)?;
+    let summary = Report::from_progress(&outcome.progress);
+    summary.write_to(report_path, format)?;
     Ok(())
 }
 
@@ -102,6 +103,7 @@ async fn main() -> Result<()> {
             config,
             output,
             report,
+            report_format,
             checkpoint_dir,
             channel_capacity,
         } => {
@@ -131,7 +133,7 @@ async fn main() -> Result<()> {
             )
             .await?
             .expect("non-precheck compare returns outcome");
-            write_report_stub(report.as_deref(), &outcome, &plan.plan_hash())?;
+            write_report(report.as_deref(), &outcome, report_format.as_deref())?;
             println!("{}", outcome.progress.diffs_total);
         }
         Commands::Precheck { config } => {
@@ -153,13 +155,14 @@ async fn main() -> Result<()> {
             config,
             output,
             report,
+            report_format,
             channel_capacity,
         } => {
-            let plan = engine::load_plan(&config)?;
+            let _plan = engine::load_plan(&config)?;
             let output = output.unwrap_or_else(|| PathBuf::from("diffs.jsonl"));
             let outcome =
                 engine::run_resume(&checkpoint, &config, &output, channel_capacity).await?;
-            write_report_stub(report.as_deref(), &outcome, &plan.plan_hash())?;
+            write_report(report.as_deref(), &outcome, report_format.as_deref())?;
             println!("{}", outcome.progress.diffs_total);
         }
         Commands::Mcp { .. } => anyhow::bail!("mcp is not implemented yet"),

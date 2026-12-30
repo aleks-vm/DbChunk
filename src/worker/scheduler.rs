@@ -18,7 +18,7 @@ use crate::diff::{DiffRecord, DiffType};
 use crate::plan::{Mode, Partition, Tolerance};
 use crate::source::{KeyRange, Source, SourceError, TableRef};
 use crate::worker::hash_filter::{check as hash_check, HashResult};
-use crate::worker::merge_join::{merge_join, MergeJoinConfig};
+use crate::worker::merge_join::{merge_join, MergeJoinConfig, MergeStats};
 use crate::worker::partitioner::partition_range;
 
 /// Messages sent from workers to the diff consumer. `Flush` acts as a barrier:
@@ -31,6 +31,10 @@ pub enum DiffItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Progress {
+    #[serde(default)]
+    pub job_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub plan_hash: Option<String>,
     pub total: usize,
     pub done: usize,
     pub failed: usize,
@@ -40,6 +44,8 @@ pub struct Progress {
     pub rows_left: u64,
     pub rows_right: u64,
     pub diffs_total: u64,
+    #[serde(default)]
+    pub matched_rows: u64,
     pub diffs_by_type: BTreeMap<String, u64>,
     pub diffs_by_column: BTreeMap<String, u64>,
     pub diff_by_partition: BTreeMap<u32, u64>,
@@ -62,11 +68,14 @@ impl Progress {
 
     pub fn from_checkpoint(cp: &Checkpoint) -> Self {
         let mut p = Self::new(cp.partitions.len());
+        p.job_id = Some(cp.job_id);
+        p.plan_hash = Some(cp.plan_hash.clone());
         p.pending = 0;
         for state in &cp.partitions {
             match state.status {
                 PartitionStatus::Done => {
                     p.done += 1;
+                    p.matched_rows += state.matched;
                     if state.diffs > 0 {
                         p.diffs_total += state.diffs;
                         p.diff_by_partition.insert(state.id, state.diffs);
@@ -198,6 +207,7 @@ async fn persist_checkpoint(
 
 struct AttemptResult {
     diffs: u64,
+    matched_rows: u64,
     rows_left: u64,
     rows_right: u64,
     last_key: Option<crate::diff::KeyValue>,
@@ -249,6 +259,8 @@ async fn run_merge_attempt(
     );
     cfg.max_group_size = ctx.max_group_size;
     cfg.start_row_index = row_counter.load(Ordering::Relaxed);
+    let stats = Arc::new(MergeStats::default());
+    cfg.stats = Some(stats.clone());
     let mut diffs = merge_join(left, right, cfg);
 
     let mut emitted: u64 = 0;
@@ -271,6 +283,7 @@ async fn run_merge_attempt(
     }
     Ok(AttemptResult {
         diffs: emitted,
+        matched_rows: stats.matched_rows(),
         rows_left,
         rows_right,
         last_key,
@@ -370,12 +383,18 @@ async fn process_partition(
                 }
                 {
                     let mut cp = checkpoint.lock().await;
-                    cp.mark_done(partition.id, result.diffs, result.last_key.clone());
+                    cp.mark_done_full(
+                        partition.id,
+                        result.diffs,
+                        result.matched_rows,
+                        result.last_key.clone(),
+                    );
                 }
                 let _ = persist_checkpoint(&checkpoint, checkpoint_path.as_ref()).await;
                 let mut p = progress.lock().await;
                 p.done += 1;
                 p.in_progress = p.in_progress.saturating_sub(1);
+                p.matched_rows += result.matched_rows;
                 p.rows_left += result.rows_left;
                 p.rows_right += result.rows_right;
                 return;
@@ -450,6 +469,12 @@ pub async fn run_scheduler(
     diff_tx: mpsc::Sender<DiffItem>,
     start_row_index: u64,
 ) -> Result<Progress, SourceError> {
+    {
+        let mut p = progress.lock().await;
+        p.job_id = Some(ctx.job_id);
+        p.plan_hash = Some(ctx.plan_hash.clone());
+    }
+
     let runnable: Vec<Partition> = {
         let cp = checkpoint.lock().await;
         cp.partitions
