@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use dbchunk::source::mysql::MysqlSource;
 use dbchunk::source::postgres::PgSource;
 use dbchunk::source::{ColumnRef, Source};
 use tokio::sync::OnceCell;
@@ -67,4 +68,54 @@ pub fn base_plan(source_table: &str, target_table: &str) -> Plan {
         statement_timeout_ms: None,
         aggregate_timeout_ms: 30_000,
     }
+}
+
+pub fn mysql_url() -> String {
+    std::env::var("MYSQL_URL")
+        .unwrap_or_else(|_| "mysql://root:mysql@127.0.0.1:3306/testdb".to_string())
+}
+
+static MYSQL_INIT: OnceCell<()> = OnceCell::const_new();
+
+async fn exec_mysql_script(pool: &sqlx::MySqlPool, script: &str) {
+    let mut cleaned = String::new();
+    for line in script.lines() {
+        if line.trim_start().starts_with("--") {
+            continue;
+        }
+        cleaned.push_str(line);
+        cleaned.push('\n');
+    }
+    for stmt in cleaned.split(';') {
+        let stmt = stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        sqlx::query(stmt)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("mysql fixture statement failed: {e}\n{stmt}"));
+    }
+}
+
+pub async fn ensure_mysql_fixtures() {
+    MYSQL_INIT
+        .get_or_init(|| async {
+            let pool = sqlx::MySqlPool::connect(&mysql_url())
+                .await
+                .expect("connect to mysql (is the dbchunk-mysql container running?)");
+            exec_mysql_script(&pool, include_str!("../fixtures/mysql_init.sql")).await;
+        })
+        .await;
+}
+
+pub async fn mysql_source() -> MysqlSource {
+    ensure_mysql_fixtures().await;
+    MysqlSource::new(&mysql_url())
+        .await
+        .expect("create MysqlSource")
+}
+
+pub async fn mysql_arc() -> Arc<dyn Source> {
+    Arc::new(mysql_source().await)
 }

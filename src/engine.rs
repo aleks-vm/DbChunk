@@ -13,8 +13,9 @@ use crate::checkpoint::{Checkpoint, PartitionStatus};
 use crate::diff::DiffRecord;
 use crate::output::jsonl;
 use crate::plan::{Columns, Mode, Plan};
+use crate::source::mysql::{MysqlOptions, MysqlSource};
 use crate::source::postgres::{PgOptions, PgSource};
-use crate::source::{ColumnRef, Source, SourceError, TableRef};
+use crate::source::{ColumnRef, Dialect, Source, SourceError, TableRef};
 use crate::worker::hash_filter::{self, HashResult};
 use crate::worker::partitioner::Partitioner;
 use crate::worker::scheduler::{run_scheduler, DiffItem, JobContext, Progress};
@@ -58,19 +59,60 @@ fn resolve_compare_columns(
     Ok(cols)
 }
 
+fn dsn_dialect(dsn: &str) -> Result<Dialect> {
+    let scheme = dsn
+        .split_once("://")
+        .map(|(scheme, _)| scheme)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match scheme.as_str() {
+        "postgres" | "postgresql" => Ok(Dialect::Postgres),
+        "mysql" | "mariadb" => Ok(Dialect::MySql),
+        "" => anyhow::bail!(
+            "invalid DSN: missing scheme (supported: postgresql://, postgres://, mysql://, mariadb://)"
+        ),
+        other => anyhow::bail!(
+            "unsupported DSN scheme {other:?} (supported: postgresql://, postgres://, mysql://, mariadb://)"
+        ),
+    }
+}
+
+async fn build_source(
+    dsn: &str,
+    pg_options: &PgOptions,
+    mysql_options: &MysqlOptions,
+) -> Result<Arc<dyn Source>> {
+    match dsn_dialect(dsn)? {
+        Dialect::Postgres => Ok(Arc::new(
+            PgSource::new_with_options(dsn, pg_options.clone()).await?,
+        )),
+        Dialect::MySql => Ok(Arc::new(
+            MysqlSource::new_with_options(dsn, mysql_options.clone()).await?,
+        )),
+        other => anyhow::bail!("unsupported source dialect {other:?}"),
+    }
+}
+
 /// Connect to both endpoints, validate metadata and collect edge-case warnings.
 pub async fn prepare(plan: &Plan) -> Result<Prepared> {
     let mut warnings = Vec::new();
     let force_cursor_fallback = std::env::var("DBCHUNK_FORCE_CURSOR_FALLBACK")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let options = PgOptions {
-        statement_timeout_ms: plan.statement_timeout_ms.unwrap_or(0),
-        aggregate_timeout_ms: plan.aggregate_timeout_ms.max(1),
+    let statement_timeout_ms = plan.statement_timeout_ms.unwrap_or(0);
+    let aggregate_timeout_ms = plan.aggregate_timeout_ms.max(1);
+    let pg_options = PgOptions {
+        statement_timeout_ms,
+        aggregate_timeout_ms,
         cursor_fallback: force_cursor_fallback,
     };
-    let src = PgSource::new_with_options(plan.source.dsn(), options.clone()).await?;
-    let tgt = PgSource::new_with_options(plan.target.dsn(), options).await?;
+    let mysql_options = MysqlOptions {
+        statement_timeout_ms,
+        aggregate_timeout_ms,
+        cursor_fallback: force_cursor_fallback,
+    };
+    let src = build_source(plan.source.dsn(), &pg_options, &mysql_options).await?;
+    let tgt = build_source(plan.target.dsn(), &pg_options, &mysql_options).await?;
     let src_table = TableRef::new(plan.source.table.clone(), plan.source.schema.clone());
     let tgt_table = TableRef::new(plan.target.table.clone(), plan.target.schema.clone());
     let src_meta = src.metadata(&src_table).await?;
@@ -155,8 +197,8 @@ pub async fn prepare(plan: &Plan) -> Result<Prepared> {
     }
 
     Ok(Prepared {
-        source: Arc::new(src),
-        target: Arc::new(tgt),
+        source: src,
+        target: tgt,
         source_table: src_table,
         target_table: tgt_table,
         key: plan.key.clone(),
