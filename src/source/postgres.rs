@@ -1,12 +1,20 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use rust_decimal::Decimal;
-use sqlx::postgres::{PgArguments, PgPoolOptions, PgRow};
+use sqlx::postgres::{PgArguments, PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::{PgPool, Postgres, Row};
+use tokio::sync::RwLock;
 use tokio_stream::wrappers::ReceiverStream;
+use tracing::warn;
 
 use crate::arrow_util::batch_from_rows;
 use crate::diff::{KeyValue, Value};
@@ -14,27 +22,97 @@ use crate::source::{
     ColumnMeta, ColumnRef, Dialect, KeyRange, Source, SourceError, TableMeta, TableRef,
 };
 
+/// Connection options for [`PgSource`].
+#[derive(Debug, Clone)]
+pub struct PgOptions {
+    /// Server-side `statement_timeout` in milliseconds. `0` disables it, which
+    /// is the default for streaming cursors.
+    pub statement_timeout_ms: u64,
+    /// Client-side timeout for aggregate queries (`count`, `minmax`, `hash`,
+    /// `quantiles`). Does not affect streaming cursors.
+    pub aggregate_timeout_ms: u64,
+    /// Force the LIMIT/OFFSET pagination fallback instead of a cursor stream.
+    pub cursor_fallback: bool,
+}
+
+impl Default for PgOptions {
+    fn default() -> Self {
+        Self {
+            statement_timeout_ms: 0,
+            aggregate_timeout_ms: 30_000,
+            cursor_fallback: false,
+        }
+    }
+}
+
+type MetaCache = Arc<RwLock<HashMap<(Option<String>, String), TableMeta>>>;
+
 /// PostgreSQL implementation of [`Source`].
 #[derive(Clone)]
 pub struct PgSource {
     pool: PgPool,
+    options: PgOptions,
+    meta_cache: MetaCache,
 }
 
 impl PgSource {
     pub async fn new(dsn: &str) -> Result<Self, SourceError> {
+        Self::new_with_options(dsn, PgOptions::default()).await
+    }
+
+    pub async fn new_with_options(dsn: &str, options: PgOptions) -> Result<Self, SourceError> {
+        let connect_options = PgConnectOptions::from_str(dsn)
+            .map_err(SourceError::Database)?
+            .options([(
+                "statement_timeout",
+                options.statement_timeout_ms.to_string(),
+            )]);
         let pool = PgPoolOptions::new()
             .max_connections(16)
-            .connect(dsn)
+            .connect_with(connect_options)
             .await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            options,
+            meta_cache: Arc::new(RwLock::new(HashMap::new())),
+        })
     }
 
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            options: PgOptions::default(),
+            meta_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    pub fn options(&self) -> &PgOptions {
+        &self.options
+    }
+
+    /// Current session `statement_timeout` value (exposed for diagnostics).
+    pub async fn statement_timeout(&self) -> Result<String, SourceError> {
+        let v: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(v)
+    }
+
+    async fn with_aggregate_timeout<F, T>(&self, label: &str, fut: F) -> Result<T, SourceError>
+    where
+        F: Future<Output = Result<T, SourceError>>,
+    {
+        let ms = self.options.aggregate_timeout_ms.max(1);
+        match tokio::time::timeout(Duration::from_millis(ms), fut).await {
+            Ok(result) => result,
+            Err(_) => Err(SourceError::Timeout(format!(
+                "{label} exceeded aggregate_timeout_ms={ms}"
+            ))),
+        }
     }
 
     fn table_sql(table: &TableRef) -> String {
@@ -251,9 +329,70 @@ fn decode_kind(data_type: &str) -> &str {
     }
 }
 
+fn decode_row(row: &PgRow, decode_kinds: &[String]) -> Result<Vec<Value>, SourceError> {
+    let mut values = Vec::with_capacity(decode_kinds.len());
+    for (i, kind) in decode_kinds.iter().enumerate() {
+        let value = match kind.as_str() {
+            "json" => row
+                .try_get::<Option<String>, _>(i)
+                .map_err(SourceError::Database)
+                .and_then(|s| match s {
+                    Some(s) => serde_json::from_str::<serde_json::Value>(&s)
+                        .map(Value::Json)
+                        .map_err(|e| SourceError::Codec(format!("invalid json: {e}"))),
+                    None => Ok(Value::Null),
+                }),
+            "fallback_text" => row
+                .try_get::<Option<String>, _>(i)
+                .map(|v| v.map(Value::String).unwrap_or(Value::Null))
+                .map_err(SourceError::Database),
+            dt => decode_pg_value(row, i, dt),
+        };
+        values.push(value?);
+    }
+    Ok(values)
+}
+
+fn hash_columns(
+    meta: &TableMeta,
+    key: &[ColumnRef],
+    cols: &[ColumnRef],
+) -> Result<Vec<String>, SourceError> {
+    let mut all_cols: Vec<String> = key.to_vec();
+    for c in cols {
+        if !all_cols.contains(c) {
+            all_cols.push(c.clone());
+        }
+    }
+    if all_cols.is_empty() {
+        return Err(SourceError::Config("no columns to hash".into()));
+    }
+    for c in &all_cols {
+        if !meta.has_column(c) {
+            return Err(SourceError::Config(format!("column {c:?} not found")));
+        }
+    }
+    Ok(all_cols)
+}
+
+fn hash_row_expr(all_cols: &[String]) -> String {
+    format!(
+        "concat_ws('|', {})",
+        all_cols
+            .iter()
+            .map(|c| format!("COALESCE({}::text, '\\N')", qi(c)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 #[async_trait]
 impl Source for PgSource {
     async fn metadata(&self, table: &TableRef) -> Result<TableMeta, SourceError> {
+        let cache_key = (table.schema.clone(), table.table.clone());
+        if let Some(meta) = self.meta_cache.read().await.get(&cache_key).cloned() {
+            return Ok(meta);
+        }
         let schema = Self::resolve_schema(table);
         let rows = sqlx::query(
             "SELECT column_name, data_type, is_nullable \
@@ -305,10 +444,15 @@ impl Source for PgSource {
             .map(|r| r.try_get::<String, _>("column_name"))
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(TableMeta {
+        let meta = TableMeta {
             columns,
             primary_key,
-        })
+        };
+        self.meta_cache
+            .write()
+            .await
+            .insert(cache_key, meta.clone());
+        Ok(meta)
     }
 
     async fn count(
@@ -335,7 +479,12 @@ impl Source for PgSource {
                 KeyValue::Bytes(v) => query.bind(v),
             };
         }
-        let count = query.fetch_one(&self.pool).await?;
+        let count = self
+            .with_aggregate_timeout("count", async {
+                let value = query.fetch_one(&self.pool).await?;
+                Ok::<i64, SourceError>(value)
+            })
+            .await?;
         Ok(count as u64)
     }
 
@@ -357,7 +506,12 @@ impl Source for PgSource {
             "SELECT MIN({expr})::text AS min_v, MAX({expr})::text AS max_v FROM {}",
             Self::table_sql(table)
         );
-        let row = sqlx::query(&sql).fetch_one(&self.pool).await?;
+        let row = self
+            .with_aggregate_timeout("minmax", async {
+                let row = sqlx::query(&sql).fetch_one(&self.pool).await?;
+                Ok::<PgRow, SourceError>(row)
+            })
+            .await?;
         let min_v: Option<String> = row.try_get("min_v")?;
         let max_v: Option<String> = row.try_get("max_v")?;
         match (min_v, max_v) {
@@ -400,9 +554,14 @@ impl Source for PgSource {
             Self::table_sql(table),
             qi(key_col)
         );
-        let rows = sqlx::query(&sql)
-            .bind(buckets as i32)
-            .fetch_all(&self.pool)
+        let rows = self
+            .with_aggregate_timeout("quantiles", async {
+                let rows = sqlx::query(&sql)
+                    .bind(buckets as i32)
+                    .fetch_all(&self.pool)
+                    .await?;
+                Ok::<Vec<PgRow>, SourceError>(rows)
+            })
             .await?;
         let mut boundaries = Vec::new();
         for row in rows {
@@ -419,6 +578,46 @@ impl Source for PgSource {
         Ok(boundaries)
     }
 
+    async fn count_and_hash(
+        &self,
+        table: &TableRef,
+        range: Option<&KeyRange>,
+        key: &[ColumnRef],
+        cols: &[ColumnRef],
+    ) -> Result<(u64, u128), SourceError> {
+        let meta = self.metadata(table).await?;
+        let all_cols = hash_columns(&meta, key, cols)?;
+        let row_expr = hash_row_expr(&all_cols);
+        let (where_sql, binds) = match range {
+            Some(r) => range_predicate(&meta, key, r, 1)?,
+            None => (String::new(), Vec::new()),
+        };
+        let sql = format!(
+            "SELECT COUNT(*)::bigint AS cnt, \
+                    COALESCE(BIT_XOR(hashtextextended({row_expr}, 0)), 0)::bigint AS lo, \
+                    COALESCE(BIT_XOR(hashtextextended({row_expr}, 1)), 0)::bigint AS hi \
+             FROM {}{where_sql}",
+            Self::table_sql(table)
+        );
+        let mut query = sqlx::query(&sql);
+        for b in binds {
+            query = bind_owned(query, b);
+        }
+        let row = self
+            .with_aggregate_timeout("count_and_hash", async {
+                let row = query.fetch_one(&self.pool).await?;
+                Ok::<PgRow, SourceError>(row)
+            })
+            .await?;
+        let cnt: i64 = row.try_get("cnt")?;
+        let lo: i64 = row.try_get("lo")?;
+        let hi: i64 = row.try_get("hi")?;
+        Ok((
+            (cnt as u64),
+            ((hi as u64 as u128) << 64) | (lo as u64 as u128),
+        ))
+    }
+
     async fn hash(
         &self,
         table: &TableRef,
@@ -427,28 +626,8 @@ impl Source for PgSource {
         cols: &[ColumnRef],
     ) -> Result<u128, SourceError> {
         let meta = self.metadata(table).await?;
-        let mut all_cols: Vec<String> = key.to_vec();
-        for c in cols {
-            if !all_cols.contains(c) {
-                all_cols.push(c.clone());
-            }
-        }
-        if all_cols.is_empty() {
-            return Err(SourceError::Config("no columns to hash".into()));
-        }
-        for c in &all_cols {
-            if !meta.has_column(c) {
-                return Err(SourceError::Config(format!("column {c:?} not found")));
-            }
-        }
-        let row_expr = format!(
-            "concat_ws('|', {})",
-            all_cols
-                .iter()
-                .map(|c| format!("COALESCE({}::text, '\\N')", qi(c)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        let all_cols = hash_columns(&meta, key, cols)?;
+        let row_expr = hash_row_expr(&all_cols);
         let (where_sql, binds) = match range {
             Some(r) => range_predicate(&meta, key, r, 1)?,
             None => (String::new(), Vec::new()),
@@ -463,7 +642,12 @@ impl Source for PgSource {
         for b in binds {
             query = bind_owned(query, b);
         }
-        let row = query.fetch_one(&self.pool).await?;
+        let row = self
+            .with_aggregate_timeout("hash", async {
+                let row = query.fetch_one(&self.pool).await?;
+                Ok::<PgRow, SourceError>(row)
+            })
+            .await?;
         let lo: i64 = row.try_get("lo")?;
         let hi: i64 = row.try_get("hi")?;
         Ok(((hi as u64 as u128) << 64) | (lo as u64 as u128))
@@ -517,76 +701,131 @@ impl Source for PgSource {
             Some(r) => range_predicate(&meta, key, r, 1)?,
             None => (String::new(), Vec::new()),
         };
-        let sql = format!(
-            "SELECT {select_list} FROM {}{where_sql} ORDER BY {order_list}",
-            Self::table_sql(table)
-        );
+        let table_sql = Self::table_sql(table);
+        let sql = format!("SELECT {select_list} FROM {table_sql}{where_sql} ORDER BY {order_list}");
         let decode_kinds: Vec<String> = data_types
             .iter()
             .map(|dt| decode_kind(dt).to_string())
             .collect();
-        let pool = self.pool.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<RecordBatch, SourceError>>(4);
+
+        if self.options.cursor_fallback {
+            warn!(
+                cursor_fallback = true,
+                table = %table.table,
+                "cursor streaming unavailable; falling back to LIMIT/OFFSET pagination"
+            );
+            let pool = self.pool.clone();
+            tokio::spawn(async move {
+                let mut offset: i64 = 0;
+                loop {
+                    let limit_idx = binds.len() + 1;
+                    let offset_idx = limit_idx + 1;
+                    let sql = format!(
+                        "SELECT {select_list} FROM {table_sql}{where_sql} ORDER BY {order_list} \
+                         LIMIT ${limit_idx} OFFSET ${offset_idx}"
+                    );
+                    let mut query = sqlx::query(&sql);
+                    for b in &binds {
+                        query = bind_owned(query, b.clone());
+                    }
+                    query = query.bind(batch_size as i64).bind(offset);
+                    let rows = match query.fetch_all(&pool).await {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            let _ = tx.send(Err(SourceError::Database(e))).await;
+                            return;
+                        }
+                    };
+                    let n = rows.len();
+                    if n == 0 {
+                        return;
+                    }
+                    let mut buf = Vec::with_capacity(n);
+                    for row in &rows {
+                        match decode_row(row, &decode_kinds) {
+                            Ok(values) => buf.push(values),
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                return;
+                            }
+                        }
+                    }
+                    match batch_from_rows(&proj, &buf) {
+                        Ok(b) => {
+                            if tx.send(Ok(b)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e)).await;
+                            return;
+                        }
+                    }
+                    offset += n as i64;
+                    if n < batch_size {
+                        return;
+                    }
+                }
+            });
+            return Ok(Box::pin(ReceiverStream::new(rx)));
+        }
+
+        let pool = self.pool.clone();
         tokio::spawn(async move {
+            // Per-stream REPEATABLE READ READ ONLY snapshot so concurrent
+            // writers cannot make a single partition inconsistent.
+            let mut conn = match pool.acquire().await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    let _ = tx.send(Err(SourceError::Database(e))).await;
+                    return;
+                }
+            };
+            if let Err(e) = sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *conn)
+                .await
+            {
+                let _ = tx.send(Err(SourceError::Database(e))).await;
+                return;
+            }
             let mut query = sqlx::query(&sql);
             for b in binds {
                 query = bind_owned(query, b);
             }
-            let mut stream = query.fetch(&pool);
             let mut buf: Vec<Vec<Value>> = Vec::with_capacity(batch_size);
-            loop {
-                match stream.next().await {
-                    Some(Ok(row)) => {
-                        let mut values = Vec::with_capacity(proj.len());
-                        for (i, kind) in decode_kinds.iter().enumerate() {
-                            let value = match kind.as_str() {
-                                "json" => row
-                                    .try_get::<Option<String>, _>(i)
-                                    .map_err(SourceError::Database)
-                                    .and_then(|s| match s {
-                                        Some(s) => serde_json::from_str::<serde_json::Value>(&s)
-                                            .map(Value::Json)
-                                            .map_err(|e| {
-                                                SourceError::Codec(format!("invalid json: {e}"))
-                                            }),
-                                        None => Ok(Value::Null),
-                                    }),
-                                "fallback_text" => row
-                                    .try_get::<Option<String>, _>(i)
-                                    .map(|v| v.map(Value::String).unwrap_or(Value::Null))
-                                    .map_err(SourceError::Database),
-                                dt => decode_pg_value(&row, i, dt),
-                            };
-                            match value {
-                                Ok(v) => values.push(v),
-                                Err(e) => {
-                                    let _ = tx.send(Err(e)).await;
+            {
+                let mut stream = query.fetch(&mut *conn);
+                loop {
+                    match stream.next().await {
+                        Some(Ok(row)) => match decode_row(&row, &decode_kinds) {
+                            Ok(values) => buf.push(values),
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                return;
+                            }
+                        },
+                        Some(Err(e)) => {
+                            let _ = tx.send(Err(SourceError::Database(e))).await;
+                            return;
+                        }
+                        None => break,
+                    }
+                    if buf.len() >= batch_size {
+                        let batch = batch_from_rows(&proj, &buf);
+                        buf.clear();
+                        match batch {
+                            Ok(b) => {
+                                if tx.send(Ok(b)).await.is_err() {
                                     return;
                                 }
                             }
-                        }
-                        buf.push(values);
-                        if buf.len() >= batch_size {
-                            let batch = batch_from_rows(&proj, &buf);
-                            buf.clear();
-                            match batch {
-                                Ok(b) => {
-                                    if tx.send(Ok(b)).await.is_err() {
-                                        return;
-                                    }
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(Err(e)).await;
-                                    return;
-                                }
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                return;
                             }
                         }
                     }
-                    Some(Err(e)) => {
-                        let _ = tx.send(Err(SourceError::Database(e))).await;
-                        return;
-                    }
-                    None => break,
                 }
             }
             if !buf.is_empty() {
@@ -599,11 +838,76 @@ impl Source for PgSource {
                     }
                 }
             }
+            let _ = sqlx::query("COMMIT").execute(&mut *conn).await;
         });
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
 
     fn sql_dialect(&self) -> Dialect {
         Dialect::Postgres
+    }
+
+    fn cursor_supported(&self) -> bool {
+        !self.options.cursor_fallback
+    }
+
+    async fn has_index(&self, table: &TableRef, key: &[ColumnRef]) -> Result<bool, SourceError> {
+        let key_col = key
+            .first()
+            .ok_or_else(|| SourceError::Config("key must not be empty".into()))?;
+        let schema = Self::resolve_schema(table);
+        let exists = self
+            .with_aggregate_timeout("has_index", async {
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS ( \
+                        SELECT 1 FROM pg_index i \
+                        JOIN pg_class c ON c.oid = i.indrelid \
+                        JOIN pg_namespace n ON n.oid = c.relnamespace \
+                        JOIN pg_attribute a ON a.attrelid = c.oid \
+                            AND a.attname = $3 AND NOT a.attisdropped \
+                        WHERE n.nspname = COALESCE($1::text, current_schema()) \
+                          AND c.relname = $2 AND i.indkey[0] = a.attnum )",
+                )
+                .bind(schema)
+                .bind(&table.table)
+                .bind(key_col)
+                .fetch_one(&self.pool)
+                .await?;
+                Ok::<bool, SourceError>(exists)
+            })
+            .await?;
+        Ok(exists)
+    }
+
+    async fn null_key_count(
+        &self,
+        table: &TableRef,
+        key: &[ColumnRef],
+    ) -> Result<u64, SourceError> {
+        if key.is_empty() {
+            return Ok(0);
+        }
+        let meta = self.metadata(table).await?;
+        for c in key {
+            if !meta.has_column(c) {
+                return Err(SourceError::Config(format!("key column {c:?} not found")));
+            }
+        }
+        let cond = key
+            .iter()
+            .map(|c| format!("{} IS NULL", qi(c)))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql = format!(
+            "SELECT COUNT(*)::bigint FROM {} WHERE {cond}",
+            Self::table_sql(table)
+        );
+        let count = self
+            .with_aggregate_timeout("null_key_count", async {
+                let value: i64 = sqlx::query_scalar(&sql).fetch_one(&self.pool).await?;
+                Ok::<i64, SourceError>(value)
+            })
+            .await?;
+        Ok(count as u64)
     }
 }

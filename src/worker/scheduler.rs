@@ -10,7 +10,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 use tracing::{error, warn};
 
 use crate::checkpoint::{Checkpoint, PartitionStatus};
@@ -20,6 +20,14 @@ use crate::source::{KeyRange, Source, SourceError, TableRef};
 use crate::worker::hash_filter::{check as hash_check, HashResult};
 use crate::worker::merge_join::{merge_join, MergeJoinConfig};
 use crate::worker::partitioner::partition_range;
+
+/// Messages sent from workers to the diff consumer. `Flush` acts as a barrier:
+/// the consumer flushes its output before acknowledging, so checkpoints are
+/// never marked done before all of their diff records are durable on disk.
+pub enum DiffItem {
+    Diff(Result<DiffRecord, SourceError>),
+    Flush(oneshot::Sender<()>),
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Progress {
@@ -57,7 +65,13 @@ impl Progress {
         p.pending = 0;
         for state in &cp.partitions {
             match state.status {
-                PartitionStatus::Done => p.done += 1,
+                PartitionStatus::Done => {
+                    p.done += 1;
+                    if state.diffs > 0 {
+                        p.diffs_total += state.diffs;
+                        p.diff_by_partition.insert(state.id, state.diffs);
+                    }
+                }
                 PartitionStatus::Skipped => {
                     p.skipped += 1;
                     p.skipped_partitions.push(state.id);
@@ -87,6 +101,25 @@ impl Progress {
     pub fn add_warning(&mut self, warning: impl Into<String>) {
         self.warnings.push(warning.into());
     }
+
+    pub fn elapsed_seconds(&self) -> Option<f64> {
+        let start = self.started_at?;
+        let end = self.finished_at.unwrap_or_else(Utc::now);
+        Some((end - start).num_milliseconds() as f64 / 1000.0)
+    }
+
+    /// Rough ETA based on completed (done + skipped + failed) partitions.
+    pub fn eta_seconds(&self) -> Option<f64> {
+        let completed = self.done + self.skipped + self.failed;
+        if completed == 0 || completed >= self.total {
+            return None;
+        }
+        let elapsed = self.elapsed_seconds()?;
+        if elapsed <= 0.0 {
+            return None;
+        }
+        Some(elapsed / completed as f64 * (self.total - completed) as f64)
+    }
 }
 
 pub struct JobContext {
@@ -105,6 +138,8 @@ pub struct JobContext {
     pub max_group_size: usize,
     pub retries: usize,
     pub backoff_base: Duration,
+    /// Cooperative cancellation flag shared with callers (MCP/UI cancel_job).
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl JobContext {
@@ -140,7 +175,12 @@ impl JobContext {
             max_group_size,
             retries: 3,
             backoff_base: Duration::from_millis(100),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
     }
 }
 
@@ -168,7 +208,7 @@ async fn run_merge_attempt(
     partition: &Partition,
     range: &KeyRange,
     progress: &Arc<Mutex<Progress>>,
-    diff_tx: &mpsc::Sender<Result<DiffRecord, SourceError>>,
+    diff_tx: &mpsc::Sender<DiffItem>,
     row_counter: &Arc<AtomicU64>,
 ) -> Result<AttemptResult, SourceError> {
     let rows_left = ctx
@@ -214,6 +254,9 @@ async fn run_merge_attempt(
     let mut emitted: u64 = 0;
     let mut last_key = None;
     while let Some(item) = diffs.next().await {
+        if ctx.is_cancelled() {
+            return Err(SourceError::Cancelled);
+        }
         let mut rec = item?;
         rec.row_index = row_counter.fetch_add(1, Ordering::Relaxed);
         last_key = rec.key.last().cloned();
@@ -222,7 +265,7 @@ async fn run_merge_attempt(
             p.record_diff(&rec);
         }
         emitted += 1;
-        if diff_tx.send(Ok(rec)).await.is_err() {
+        if diff_tx.send(DiffItem::Diff(Ok(rec))).await.is_err() {
             return Err(SourceError::Config("diff consumer closed".to_string()));
         }
     }
@@ -240,9 +283,12 @@ async fn process_partition(
     checkpoint: Arc<Mutex<Checkpoint>>,
     checkpoint_path: Option<PathBuf>,
     progress: Arc<Mutex<Progress>>,
-    diff_tx: mpsc::Sender<Result<DiffRecord, SourceError>>,
+    diff_tx: mpsc::Sender<DiffItem>,
     row_counter: Arc<AtomicU64>,
 ) {
+    if ctx.is_cancelled() {
+        return;
+    }
     {
         let mut cp = checkpoint.lock().await;
         cp.mark_in_progress(partition.id);
@@ -308,6 +354,20 @@ async fn process_partition(
     loop {
         match run_merge_attempt(&ctx, &partition, &range, &progress, &diff_tx, &row_counter).await {
             Ok(result) => {
+                // Barrier: wait until every diff of this partition is flushed
+                // to disk before recording the partition as done.
+                let (ack_tx, ack_rx) = oneshot::channel();
+                if diff_tx.send(DiffItem::Flush(ack_tx)).await.is_err() || ack_rx.await.is_err() {
+                    fail_partition(
+                        &partition,
+                        &checkpoint,
+                        checkpoint_path.as_ref(),
+                        &progress,
+                        "diff consumer closed before flush".to_string(),
+                    )
+                    .await;
+                    return;
+                }
                 {
                     let mut cp = checkpoint.lock().await;
                     cp.mark_done(partition.id, result.diffs, result.last_key.clone());
@@ -318,6 +378,9 @@ async fn process_partition(
                 p.in_progress = p.in_progress.saturating_sub(1);
                 p.rows_left += result.rows_left;
                 p.rows_right += result.rows_right;
+                return;
+            }
+            Err(SourceError::Cancelled) => {
                 return;
             }
             Err(e) => {
@@ -384,7 +447,7 @@ pub async fn run_scheduler(
     checkpoint: Arc<Mutex<Checkpoint>>,
     checkpoint_path: Option<PathBuf>,
     progress: Arc<Mutex<Progress>>,
-    diff_tx: mpsc::Sender<Result<DiffRecord, SourceError>>,
+    diff_tx: mpsc::Sender<DiffItem>,
     start_row_index: u64,
 ) -> Result<Progress, SourceError> {
     let runnable: Vec<Partition> = {

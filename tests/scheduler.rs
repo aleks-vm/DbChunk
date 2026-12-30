@@ -11,11 +11,13 @@ use dbchunk::source::postgres::PgSource;
 use dbchunk::source::{ColumnRef, Dialect, KeyRange, Source, SourceError, TableMeta, TableRef};
 use dbchunk::worker::hash_filter::{precheck, HashResult};
 use dbchunk::worker::partitioner::Partitioner;
-use dbchunk::worker::scheduler::{run_scheduler, JobContext, Progress};
+use dbchunk::worker::scheduler::{run_scheduler, DiffItem, JobContext, Progress};
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
 use common::{key, pg_arc, value_cols};
+
+static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn make_ctx(
     source: Arc<dyn Source>,
@@ -50,11 +52,17 @@ async fn run_scheduler_collect(
     let total = cp.partitions.len();
     let cp_arc = Arc::new(Mutex::new(cp));
     let progress = Arc::new(Mutex::new(Progress::new(total)));
-    let (tx, mut rx) = mpsc::channel::<Result<DiffRecord, SourceError>>(64);
+    let (tx, mut rx) = mpsc::channel::<DiffItem>(64);
     let consumer = tokio::spawn(async move {
         let mut diffs = Vec::new();
         while let Some(item) = rx.recv().await {
-            diffs.push(item.expect("diff item"));
+            match item {
+                DiffItem::Diff(Ok(rec)) => diffs.push(rec),
+                DiffItem::Diff(Err(e)) => panic!("diff error: {e}"),
+                DiffItem::Flush(ack) => {
+                    let _ = ack.send(());
+                }
+            }
         }
         diffs
     });
@@ -97,6 +105,7 @@ fn signatures(diffs: &[DiffRecord]) -> Vec<String> {
 
 #[tokio::test]
 async fn four_partitions_parallelism_2_and_1() {
+    let _guard = TEST_LOCK.lock().await;
     let pg = pg_arc().await;
     let pg_plain = common::pg_source().await;
     let partitions = plan_partitions(&pg_plain, "t1", "t2").await;
@@ -199,6 +208,7 @@ impl Source for FailingSource {
 
 #[tokio::test]
 async fn one_failed_partition_does_not_stop_others() {
+    let _guard = TEST_LOCK.lock().await;
     let pg_plain = common::pg_source().await;
     let partitions = plan_partitions(&pg_plain, "t1", "t2").await;
     assert_eq!(partitions.len(), 4);
@@ -245,6 +255,7 @@ async fn one_failed_partition_does_not_stop_others() {
 
 #[tokio::test]
 async fn fast_skips_identical_partitions() {
+    let _guard = TEST_LOCK.lock().await;
     let pg = pg_arc().await;
     let pg_plain = common::pg_source().await;
     let partitions = plan_partitions(&pg_plain, "t1", "t_ident").await;
@@ -264,6 +275,7 @@ async fn fast_skips_identical_partitions() {
 
 #[tokio::test]
 async fn fast_on_mismatched_partitions_matches_strict() {
+    let _guard = TEST_LOCK.lock().await;
     let pg = pg_arc().await;
     let pg_plain = common::pg_source().await;
     let partitions = plan_partitions(&pg_plain, "t1", "t2").await;
@@ -283,6 +295,7 @@ async fn fast_on_mismatched_partitions_matches_strict() {
 
 #[tokio::test]
 async fn precheck_identical_is_fast_match() {
+    let _guard = TEST_LOCK.lock().await;
     let src = pg_arc().await;
     let tgt = pg_arc().await;
     let t1 = TableRef::new("t1", None);
@@ -308,6 +321,7 @@ async fn precheck_identical_is_fast_match() {
 
 #[tokio::test]
 async fn precheck_detects_100_differences() {
+    let _guard = TEST_LOCK.lock().await;
     let src = pg_arc().await;
     let tgt = pg_arc().await;
     let t1 = TableRef::new("t1", None);

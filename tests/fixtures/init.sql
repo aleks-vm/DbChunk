@@ -69,3 +69,27 @@ INSERT INTO skew_ids SELECT g FROM generate_series(100000, 109899) AS g;
 
 DROP TABLE IF EXISTS t_ident;
 CREATE TABLE t_ident AS SELECT * FROM t1;
+
+-- Edge-case fixtures.
+DROP TABLE IF EXISTS null_keys;
+CREATE TABLE null_keys (id integer, v text);
+INSERT INTO null_keys (id, v) VALUES (1, 'a'), (NULL, 'b'), (2, 'c');
+
+DROP TABLE IF EXISTS idx_t;
+CREATE TABLE idx_t (id integer PRIMARY KEY, v text);
+INSERT INTO idx_t (id, v) VALUES (1, 'a'), (2, 'b');
+
+DROP TABLE IF EXISTS coll_a;
+CREATE TABLE coll_a (k text COLLATE "C" NOT NULL, v text);
+INSERT INTO coll_a (k, v) VALUES ('A', '1'), ('B', '2'), ('Z', '3'), ('a', '4'), ('b', '5'), ('z', '6');
+
+DROP TABLE IF EXISTS coll_b;
+CREATE TABLE coll_b (k text COLLATE "C" NOT NULL, v text);
+INSERT INTO coll_b (k, v) VALUES ('A', '1'), ('B', '2'), ('Z', '3'), ('a', '4'), ('b', '5'), ('z', '6');
+
+DROP TABLE IF EXISTS typ_a;
+DROP TABLE IF EXISTS typ_b;
+CREATE TABLE typ_a (id integer NOT NULL, v integer);
+INSERT INTO typ_a (id, v) VALUES (1, 10), (2, 20);
+CREATE TABLE typ_b (id integer NOT NULL, v text);
+INSERT INTO typ_b (id, v) VALUES (1, '10'), (2, 'abc');

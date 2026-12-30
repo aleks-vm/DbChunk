@@ -20,26 +20,23 @@ pub async fn check(
     key: &[ColumnRef],
     cols: &[ColumnRef],
 ) -> Result<HashResult, SourceError> {
-    let count_left = source.count(source_table, range, key).await?;
-    let count_right = target.count(target_table, range, key).await?;
-    if count_left != count_right {
-        return Ok(HashResult::Mismatch);
-    }
-    let hash_left = match source.hash(source_table, range, key, cols).await {
-        Ok(h) => h,
+    let (count_left, hash_left) = match source.count_and_hash(source_table, range, key, cols).await
+    {
+        Ok(v) => v,
         Err(SourceError::HashUnsupported(reason)) | Err(SourceError::Unsupported(reason)) => {
             return Ok(HashResult::Unsupported(reason))
         }
         Err(e) => return Err(e),
     };
-    let hash_right = match target.hash(target_table, range, key, cols).await {
-        Ok(h) => h,
-        Err(SourceError::HashUnsupported(reason)) | Err(SourceError::Unsupported(reason)) => {
-            return Ok(HashResult::Unsupported(reason))
-        }
-        Err(e) => return Err(e),
-    };
-    if hash_left == hash_right {
+    let (count_right, hash_right) =
+        match target.count_and_hash(target_table, range, key, cols).await {
+            Ok(v) => v,
+            Err(SourceError::HashUnsupported(reason)) | Err(SourceError::Unsupported(reason)) => {
+                return Ok(HashResult::Unsupported(reason))
+            }
+            Err(e) => return Err(e),
+        };
+    if count_left == count_right && hash_left == hash_right {
         Ok(HashResult::Match)
     } else {
         Ok(HashResult::Mismatch)

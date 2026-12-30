@@ -1,0 +1,423 @@
+//! Core job engine shared by the CLI, MCP server and UI.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use tokio::sync::{mpsc, Mutex};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::checkpoint::{Checkpoint, PartitionStatus};
+use crate::diff::DiffRecord;
+use crate::output::jsonl;
+use crate::plan::{Columns, Mode, Plan};
+use crate::source::postgres::{PgOptions, PgSource};
+use crate::source::{ColumnRef, Source, SourceError, TableRef};
+use crate::worker::hash_filter::{self, HashResult};
+use crate::worker::partitioner::Partitioner;
+use crate::worker::scheduler::{run_scheduler, DiffItem, JobContext, Progress};
+
+pub fn load_plan(path: &Path) -> Result<Plan> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("read plan {}", path.display()))?;
+    let plan: Plan =
+        serde_yaml::from_str(&text).with_context(|| format!("parse plan {}", path.display()))?;
+    plan.validate().map_err(anyhow::Error::msg)?;
+    Ok(plan)
+}
+
+pub struct Prepared {
+    pub source: Arc<dyn Source>,
+    pub target: Arc<dyn Source>,
+    pub source_table: TableRef,
+    pub target_table: TableRef,
+    pub key: Vec<ColumnRef>,
+    pub compare_columns: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn resolve_compare_columns(
+    plan: &Plan,
+    source_cols: &[String],
+    target_cols: &[String],
+) -> Result<Vec<String>> {
+    let cols = match &plan.columns {
+        Columns::All => plan.resolve_columns(source_cols),
+        Columns::List(list) => list.clone(),
+    };
+    for c in &cols {
+        if !source_cols.contains(c) {
+            anyhow::bail!("column {c:?} not found in source table");
+        }
+        if !target_cols.contains(c) {
+            anyhow::bail!("column {c:?} not found in target table");
+        }
+    }
+    Ok(cols)
+}
+
+/// Connect to both endpoints, validate metadata and collect edge-case warnings.
+pub async fn prepare(plan: &Plan) -> Result<Prepared> {
+    let mut warnings = Vec::new();
+    let force_cursor_fallback = std::env::var("DBCHUNK_FORCE_CURSOR_FALLBACK")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let options = PgOptions {
+        statement_timeout_ms: plan.statement_timeout_ms.unwrap_or(0),
+        aggregate_timeout_ms: plan.aggregate_timeout_ms.max(1),
+        cursor_fallback: force_cursor_fallback,
+    };
+    let src = PgSource::new_with_options(plan.source.dsn(), options.clone()).await?;
+    let tgt = PgSource::new_with_options(plan.target.dsn(), options).await?;
+    let src_table = TableRef::new(plan.source.table.clone(), plan.source.schema.clone());
+    let tgt_table = TableRef::new(plan.target.table.clone(), plan.target.schema.clone());
+    let src_meta = src.metadata(&src_table).await?;
+    let tgt_meta = tgt.metadata(&tgt_table).await?;
+
+    for k in &plan.key {
+        if !src_meta.has_column(k) {
+            anyhow::bail!("key column {k:?} not found in source table");
+        }
+        if !tgt_meta.has_column(k) {
+            anyhow::bail!("key column {k:?} not found in target table");
+        }
+    }
+    let compare_columns =
+        resolve_compare_columns(plan, &src_meta.column_names(), &tgt_meta.column_names())?;
+
+    if !plan.allow_null_key {
+        let src_nulls = src.null_key_count(&src_table, &plan.key).await?;
+        if src_nulls > 0 {
+            anyhow::bail!(
+                "key column(s) {:?} contain {src_nulls} NULL value(s) in source table {:?}; \
+                 key must not contain NULL. Clean the data or set allow_null_key: true to allow NULL keys",
+                plan.key,
+                plan.source.table
+            );
+        }
+        let tgt_nulls = tgt.null_key_count(&tgt_table, &plan.key).await?;
+        if tgt_nulls > 0 {
+            anyhow::bail!(
+                "key column(s) {:?} contain {tgt_nulls} NULL value(s) in target table {:?}; \
+                 key must not contain NULL. Clean the data or set allow_null_key: true to allow NULL keys",
+                plan.key,
+                plan.target.table
+            );
+        }
+    }
+
+    if !src.cursor_supported() {
+        let msg = format!(
+            "source {:?}: streaming cursor is not supported by the configured driver mode; \
+             falling back to LIMIT/OFFSET pagination (degraded performance)",
+            plan.source.table
+        );
+        warn!("{msg}");
+        warnings.push(msg);
+    }
+    if !tgt.cursor_supported() {
+        let msg = format!(
+            "target {:?}: streaming cursor is not supported by the configured driver mode; \
+             falling back to LIMIT/OFFSET pagination (degraded performance)",
+            plan.target.table
+        );
+        warn!("{msg}");
+        warnings.push(msg);
+    }
+
+    if !src.has_index(&src_table, &plan.key).await.unwrap_or(true) {
+        let msg = format!(
+            "source table {:?}: no index on key column(s) {:?}; sorting will happen on disk \
+             and ETA is recalculated from progress",
+            plan.source.table, plan.key
+        );
+        warn!("{msg}");
+        warnings.push(msg);
+    }
+    if !tgt.has_index(&tgt_table, &plan.key).await.unwrap_or(true) {
+        let msg = format!(
+            "target table {:?}: no index on key column(s) {:?}; sorting will happen on disk \
+             and ETA is recalculated from progress",
+            plan.target.table, plan.key
+        );
+        warn!("{msg}");
+        warnings.push(msg);
+    }
+
+    if plan.source.dsn() != plan.target.dsn() {
+        let msg = "cross-database comparison: each side is read in its own REPEATABLE READ \
+                   snapshot per partition; concurrent writes between snapshots may appear as diffs"
+            .to_string();
+        warn!("{msg}");
+        warnings.push(msg);
+    }
+
+    Ok(Prepared {
+        source: Arc::new(src),
+        target: Arc::new(tgt),
+        source_table: src_table,
+        target_table: tgt_table,
+        key: plan.key.clone(),
+        compare_columns,
+        warnings,
+    })
+}
+
+pub fn spawn_jsonl_writer(
+    path: PathBuf,
+    append: bool,
+    mut rx: mpsc::Receiver<DiffItem>,
+) -> tokio::task::JoinHandle<Result<u64>> {
+    tokio::spawn(async move {
+        let mut writer = if append {
+            jsonl::Writer::append(&path)?
+        } else {
+            jsonl::Writer::new(&path)?
+        };
+        let mut n = 0u64;
+        while let Some(item) = rx.recv().await {
+            match item {
+                DiffItem::Diff(Ok(rec)) => {
+                    writer.write_record(&rec)?;
+                    n += 1;
+                }
+                DiffItem::Diff(Err(e)) => {
+                    writer.flush()?;
+                    return Err(e.into());
+                }
+                DiffItem::Flush(ack) => {
+                    writer.flush()?;
+                    let _ = ack.send(());
+                }
+            }
+        }
+        writer.flush()?;
+        Ok(n)
+    })
+}
+
+/// On resume, drop diff records belonging to partitions that are not finished
+/// so a restarted partition never duplicates already-written records.
+/// Returns the next free `row_index`.
+pub fn filter_resume_output(path: &Path, checkpoint: &Checkpoint) -> Result<u64> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let done: BTreeSet<u32> = checkpoint
+        .partitions
+        .iter()
+        .filter(|p| p.status == PartitionStatus::Done)
+        .map(|p| p.id)
+        .collect();
+    let content = std::fs::read_to_string(path)?;
+    let mut kept = String::new();
+    let mut max_row_index: Option<u64> = None;
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let rec: DiffRecord = serde_json::from_str(line)?;
+        if done.contains(&rec.partition_id) {
+            max_row_index = Some(max_row_index.map_or(rec.row_index, |m| m.max(rec.row_index)));
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    std::fs::write(path, kept)?;
+    Ok(max_row_index.map_or(0, |m| m + 1))
+}
+
+pub fn checkpoint_path(dir: Option<&Path>) -> Option<PathBuf> {
+    dir.map(|d| d.join("checkpoint.json"))
+}
+
+pub struct JobOutcome {
+    pub job_id: Uuid,
+    pub progress: Progress,
+    pub written: u64,
+}
+
+/// Run (or resume) a comparison job writing diffs to `output`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_plan(
+    plan: Plan,
+    prepared: Prepared,
+    output: &Path,
+    cp_path: Option<PathBuf>,
+    channel_capacity: usize,
+    resume: Option<Checkpoint>,
+) -> Result<JobOutcome> {
+    let partitions = match &resume {
+        Some(cp) => cp.from_partitions(),
+        None => {
+            Partitioner::plan(
+                prepared.source.as_ref(),
+                prepared.target.as_ref(),
+                &prepared.source_table,
+                &prepared.target_table,
+                &prepared.key,
+                plan.partitioning.strategy,
+                plan.partitioning.count,
+                &plan.partitioning.boundaries,
+            )
+            .await?
+        }
+    };
+
+    let job_id = resume
+        .as_ref()
+        .map(|c| c.job_id)
+        .unwrap_or_else(Uuid::new_v4);
+    let plan_hash = plan.plan_hash();
+    let checkpoint = match resume {
+        Some(cp) => {
+            if cp.plan_hash != plan_hash {
+                anyhow::bail!(
+                    "checkpoint plan_hash {} does not match current plan {}",
+                    cp.plan_hash,
+                    plan_hash
+                );
+            }
+            cp
+        }
+        None => Checkpoint::new(job_id, plan_hash, &partitions),
+    };
+
+    let append = cp_path.is_some() && output.exists() && output.metadata()?.len() > 0;
+    let start_row_index = if append {
+        filter_resume_output(output, &checkpoint)?
+    } else {
+        0
+    };
+
+    if let Some(path) = &cp_path {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Checkpoint::write_atomic(path, &checkpoint)?;
+    }
+
+    let progress = if append {
+        Progress::from_checkpoint(&checkpoint)
+    } else {
+        Progress::new(checkpoint.partitions.len())
+    };
+    let progress = Arc::new(Mutex::new(progress));
+    {
+        let mut p = progress.lock().await;
+        for warning in &prepared.warnings {
+            p.add_warning(warning.clone());
+        }
+    }
+    let checkpoint = Arc::new(Mutex::new(checkpoint));
+
+    let ctx = Arc::new(JobContext::new(
+        job_id,
+        plan.plan_hash(),
+        prepared.source.clone(),
+        prepared.target.clone(),
+        prepared.source_table.clone(),
+        prepared.target_table.clone(),
+        prepared.key.clone(),
+        prepared.compare_columns.clone(),
+        plan.mode,
+        plan.tolerances.clone(),
+        plan.batch_size,
+        plan.parallelism,
+        plan.max_group_size,
+    ));
+
+    let (tx, rx) = mpsc::channel(channel_capacity.max(1));
+    let writer = spawn_jsonl_writer(output.to_path_buf(), append, rx);
+    let result = run_scheduler(
+        ctx,
+        checkpoint.clone(),
+        cp_path.clone(),
+        progress.clone(),
+        tx,
+        start_row_index,
+    )
+    .await;
+    let joined = writer.await;
+    let written = joined??;
+    let scheduler_progress = result?;
+    let final_progress = progress.lock().await.clone();
+    info!(
+        job_id = %job_id,
+        diffs = scheduler_progress.diffs_total,
+        written,
+        done = final_progress.done,
+        skipped = final_progress.skipped,
+        failed = final_progress.failed,
+        "compare finished"
+    );
+    Ok(JobOutcome {
+        job_id,
+        progress: final_progress,
+        written,
+    })
+}
+
+pub async fn precheck_plan(plan: &Plan) -> Result<HashResult> {
+    let prepared = prepare(plan).await?;
+    let res = hash_filter::precheck(
+        prepared.source.as_ref(),
+        prepared.target.as_ref(),
+        &prepared.source_table,
+        &prepared.target_table,
+        &prepared.key,
+        &prepared.compare_columns,
+    )
+    .await?;
+    Ok(res)
+}
+
+/// `compare` entry point: plan path, output path, optional checkpoint dir.
+pub async fn run_compare(
+    config: &Path,
+    output: &Path,
+    checkpoint_dir: Option<&Path>,
+    channel_capacity: usize,
+) -> Result<Option<JobOutcome>> {
+    let plan = load_plan(config)?;
+    if plan.mode == Mode::Precheck {
+        return Ok(None);
+    }
+    let prepared = prepare(&plan).await?;
+    let cp_path = checkpoint_path(checkpoint_dir);
+    let outcome = run_with_plan(plan, prepared, output, cp_path, channel_capacity, None).await?;
+    Ok(Some(outcome))
+}
+
+/// `resume` entry point.
+pub async fn run_resume(
+    checkpoint_file: &Path,
+    config: &Path,
+    output: &Path,
+    channel_capacity: usize,
+) -> Result<JobOutcome> {
+    let plan = load_plan(config)?;
+    let cp = Checkpoint::read(checkpoint_file)
+        .with_context(|| format!("read checkpoint {}", checkpoint_file.display()))?;
+    let prepared = prepare(&plan).await?;
+    run_with_plan(
+        plan,
+        prepared,
+        output,
+        Some(checkpoint_file.to_path_buf()),
+        channel_capacity,
+        Some(cp),
+    )
+    .await
+}
+
+/// Remove stale records for unfinished partitions before resuming (helper for
+/// callers that own the writer).
+pub fn resume_row_index(output: &Path, checkpoint: &Checkpoint) -> Result<u64> {
+    filter_resume_output(output, checkpoint)
+}
+
+#[allow(dead_code)]
+fn _assert_source_error_used(_: SourceError) {}

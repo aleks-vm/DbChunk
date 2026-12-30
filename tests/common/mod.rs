@@ -44,3 +44,27 @@ pub fn key() -> Vec<ColumnRef> {
 pub fn value_cols() -> Vec<ColumnRef> {
     vec!["name".to_string(), "amount".to_string(), "f".to_string()]
 }
+
+use dbchunk::plan::{Columns, Mode, PartitionStrategy, Partitioning, Plan, SourceSpec, Tolerance};
+
+pub fn base_plan(source_table: &str, target_table: &str) -> Plan {
+    Plan {
+        source: SourceSpec::new(database_url(), source_table),
+        target: SourceSpec::new(database_url(), target_table),
+        key: key(),
+        columns: Columns::All,
+        mode: Mode::Strict,
+        tolerances: Tolerance::default(),
+        partitioning: Partitioning {
+            strategy: PartitionStrategy::None,
+            count: 1,
+            boundaries: Vec::new(),
+        },
+        batch_size: 1000,
+        parallelism: 2,
+        max_group_size: 10000,
+        allow_null_key: false,
+        statement_timeout_ms: None,
+        aggregate_timeout_ms: 30_000,
+    }
+}

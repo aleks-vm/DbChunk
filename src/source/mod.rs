@@ -117,6 +117,10 @@ pub enum SourceError {
     HashUnsupported(String),
     #[error("io error: {0}")]
     Io(String),
+    #[error("query timed out: {0}")]
+    Timeout(String),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 #[async_trait]
@@ -158,6 +162,21 @@ pub trait Source: Send + Sync {
         cols: &[ColumnRef],
     ) -> Result<u128, SourceError>;
 
+    /// Combined `(count, hash)` for a range. Sources with a native single-pass
+    /// implementation should override this to halve round-trips in fast mode
+    /// and precheck.
+    async fn count_and_hash(
+        &self,
+        table: &TableRef,
+        range: Option<&KeyRange>,
+        key: &[ColumnRef],
+        cols: &[ColumnRef],
+    ) -> Result<(u64, u128), SourceError> {
+        let count = self.count(table, range, key).await?;
+        let hash = self.hash(table, range, key, cols).await?;
+        Ok((count, hash))
+    }
+
     async fn stream_range(
         &self,
         table: &TableRef,
@@ -168,4 +187,27 @@ pub trait Source: Send + Sync {
     ) -> Result<BoxStream<'static, Result<RecordBatch, SourceError>>, SourceError>;
 
     fn sql_dialect(&self) -> Dialect;
+
+    /// Whether the source supports a streaming cursor (or equivalent) for
+    /// `stream_range`. Sources returning `false` must still implement
+    /// `stream_range`, typically via a LIMIT/OFFSET fallback.
+    fn cursor_supported(&self) -> bool {
+        true
+    }
+
+    /// Whether the leading key column is backed by an index.
+    async fn has_index(&self, table: &TableRef, key: &[ColumnRef]) -> Result<bool, SourceError> {
+        let _ = (table, key);
+        Ok(true)
+    }
+
+    /// Count rows where any key column is NULL.
+    async fn null_key_count(
+        &self,
+        table: &TableRef,
+        key: &[ColumnRef],
+    ) -> Result<u64, SourceError> {
+        let _ = (table, key);
+        Ok(0)
+    }
 }

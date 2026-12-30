@@ -32,3 +32,5 @@ batch_size: 5000
 parallelism: 4
 max_group_size: 10000
 allow_null_key: false
+# statement_timeout_ms: 0            # server-side cursor timeout, 0 = disabled
+# aggregate_timeout_ms: 30000         # client-side timeout for COUNT/MIN/MAX/hash

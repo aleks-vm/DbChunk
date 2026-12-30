@@ -18,6 +18,10 @@ fn default_max_group_size() -> usize {
     10000
 }
 
+fn default_aggregate_timeout_ms() -> u64 {
+    30_000
+}
+
 /// Complete comparison plan (see docs/plan-schema.md).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
@@ -40,6 +44,13 @@ pub struct Plan {
     pub max_group_size: usize,
     #[serde(default)]
     pub allow_null_key: bool,
+    /// Server-side `statement_timeout` in milliseconds; `None` means 0
+    /// (disabled) which is recommended for streaming cursors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_timeout_ms: Option<u64>,
+    /// Client-side timeout for aggregate queries (count/minmax/hash/quantiles).
+    #[serde(default = "default_aggregate_timeout_ms")]
+    pub aggregate_timeout_ms: u64,
 }
 
 fn default_columns() -> Columns {
