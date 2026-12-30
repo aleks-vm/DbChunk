@@ -1,7 +1,10 @@
 //! Core job engine shared by the CLI, MCP server and UI.
 
 use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -248,8 +251,29 @@ pub fn spawn_jsonl_writer(
     })
 }
 
+static RESUME_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn resume_temp_path(path: &Path) -> PathBuf {
+    let counter = RESUME_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "diffs.jsonl".to_string());
+    let tmp_name = format!(".{file_name}.{pid}.{counter}.tmp");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+fn trim_line_ending(line: &str) -> &str {
+    line.trim_end_matches(['\r', '\n'])
+}
+
 /// On resume, drop diff records belonging to partitions that are not finished
 /// so a restarted partition never duplicates already-written records.
+/// Streams the file into a temporary file and atomically replaces the output.
 /// Returns the next free `row_index`.
 pub fn filter_resume_output(path: &Path, checkpoint: &Checkpoint) -> Result<u64> {
     if !path.exists() {
@@ -261,22 +285,74 @@ pub fn filter_resume_output(path: &Path, checkpoint: &Checkpoint) -> Result<u64>
         .filter(|p| p.status == PartitionStatus::Done)
         .map(|p| p.id)
         .collect();
-    let content = std::fs::read_to_string(path)?;
-    let mut kept = String::new();
-    let mut max_row_index: Option<u64> = None;
-    for line in content.lines() {
-        if line.trim().is_empty() {
-            continue;
+    let tmp = resume_temp_path(path);
+    let result: Result<u64> = (|| {
+        let input =
+            File::open(path).with_context(|| format!("open diff output {}", path.display()))?;
+        let mut reader = BufReader::new(input);
+        let output = File::create(&tmp)
+            .with_context(|| format!("create temporary diff output {}", tmp.display()))?;
+        let mut writer = BufWriter::new(output);
+        let mut line = String::new();
+        let mut max_row_index: Option<u64> = None;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let text = trim_line_ending(&line);
+            if text.trim().is_empty() {
+                continue;
+            }
+            let rec: DiffRecord = serde_json::from_str(text)?;
+            if done.contains(&rec.partition_id) {
+                max_row_index = Some(max_row_index.map_or(rec.row_index, |m| m.max(rec.row_index)));
+                writer.write_all(text.as_bytes())?;
+                writer.write_all(b"\n")?;
+            }
         }
-        let rec: DiffRecord = serde_json::from_str(line)?;
-        if done.contains(&rec.partition_id) {
-            max_row_index = Some(max_row_index.map_or(rec.row_index, |m| m.max(rec.row_index)));
-            kept.push_str(line);
-            kept.push('\n');
+        writer.flush()?;
+        let output = writer
+            .into_inner()
+            .map_err(|err| std::io::Error::other(err.into_error()))?;
+        output.sync_all()?;
+        drop(output);
+        if cfg!(windows) && path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(max_row_index.map_or(0, |m| m + 1))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Rebuild diff breakdown counters from an existing JSONL output file using
+/// constant memory (one line at a time). Malformed lines and I/O errors are
+/// ignored, matching the previous lenient resume behavior.
+fn rebuild_progress_diffs(path: &Path, progress: &mut Progress) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = trim_line_ending(&line);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(rec) = serde_json::from_str::<DiffRecord>(text) {
+                    progress.record_diff(&rec);
+                }
+            }
         }
     }
-    std::fs::write(path, kept)?;
-    Ok(max_row_index.map_or(0, |m| m + 1))
 }
 
 pub fn checkpoint_path(dir: Option<&Path>) -> Option<PathBuf> {
@@ -404,13 +480,7 @@ pub async fn run_with_plan_runtime(
         p.diffs_by_type.clear();
         p.diffs_by_column.clear();
         p.diff_by_partition.clear();
-        if let Ok(content) = std::fs::read_to_string(output) {
-            for line in content.lines().filter(|l| !l.trim().is_empty()) {
-                if let Ok(rec) = serde_json::from_str::<DiffRecord>(line) {
-                    p.record_diff(&rec);
-                }
-            }
-        }
+        rebuild_progress_diffs(output, &mut p);
         p
     } else {
         Progress::new(checkpoint.partitions.len())

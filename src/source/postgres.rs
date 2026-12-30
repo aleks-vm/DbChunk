@@ -239,9 +239,7 @@ fn parse_key_text(data_type: &str, s: &str) -> Result<KeyValue, SourceError> {
     }
     if data_type == "date" {
         if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            return Ok(KeyValue::String(
-                d.and_hms_opt(0, 0, 0).unwrap().and_utc().to_rfc3339(),
-            ));
+            return Ok(KeyValue::String(d.to_string()));
         }
     }
     Ok(KeyValue::String(s.to_string()))
@@ -954,5 +952,14 @@ mod tests {
         }
         let kv = parse_key_text("timestamp with time zone", "2024-01-01 00:00:00+00").unwrap();
         assert!(matches!(kv, KeyValue::Timestamp(_)));
+    }
+
+    #[test]
+    fn parses_date_key_text_like_value_conversion() {
+        let date = NaiveDate::from_ymd_opt(2024, 5, 1).unwrap();
+        let from_text = parse_key_text("date", "2024-05-01").unwrap();
+        let from_value = KeyValue::from_value(&Value::Date(date)).unwrap();
+        assert_eq!(from_text, KeyValue::String("2024-05-01".to_string()));
+        assert_eq!(from_text, from_value);
     }
 }
