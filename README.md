@@ -33,9 +33,9 @@ and plan.
   credentials never appear in logs, errors, reports or MCP responses.
 - **Single static-ish binary**: no Python/Node runtime required; only Rust
   (stable) to build.
-- **Verified at 50M rows**: strict 50M-row comparison in 76 s / ~225 MiB RSS;
-  identical 50M tables skipped in `fast` with ~7.4 MiB RSS
-  ([BENCHMARKS.md](BENCHMARKS.md)).
+- **Verified at 50M rows, same- and cross-dialect**: strict diffs in 76–115 s
+  at ~225–234 MiB RSS; `fast`/`precheck` handle identical 50M tables at
+  7–43 MiB RSS ([BENCHMARKS.md](BENCHMARKS.md)).
 
 ## Requirements
 

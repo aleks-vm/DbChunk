@@ -119,6 +119,50 @@ settings DbChunk is ~1.8× faster; with `--threads 8` data-diff `joindiff` is
 ~20% faster than DbChunk `strict`. DbChunk `fast`/`precheck` use 7–8 MiB RSS
 and `precheck`/`fast` skip identical partitions entirely.
 
+## Cross-dialect 50M-row verification (PostgreSQL → MariaDB)
+
+PostgreSQL 16.16 `big_src` (50,000,000 rows, 5,511 MB) against MariaDB 11.4
+`big_my_dst` (49,999,510 rows, 4,085 MB data) and identical `big_my_src`
+(50,000,000 rows). MariaDB schema: `id BIGINT PRIMARY KEY`, `name TEXT`,
+`amount DECIMAL(12,2)`, `payload CHAR(32)` with the same values. Expected
+result: **50,510 diffs** (50,000 changed `amount`, 500 missing right,
+10 missing left). Same host and plan as above (32 partitions, batch 10,000,
+8 workers). Single run per configuration; OS page cache was not dropped.
+
+| Run | Result | Wall time | Peak RSS |
+| --- | --- | ---: | ---: |
+| `strict`, PostgreSQL → MariaDB differing tables | 50,510 diffs (32/32 partitions) | 115.3 s | 234 MiB |
+| `precheck`, identical tables | `match` | 150.4 s | 10.6 MiB |
+| `fast`, identical tables | 0 diffs, 32/32 partitions skipped | 156.6 s | 43.2 MiB |
+
+Cross-dialect `fast`/`precheck` stream both sides and compute a portable
+canonical hash instead of relying on server-side SQL hash functions, so they
+reduce diff-construction CPU/memory but remain I/O-bound. Each side is read in
+its own `REPEATABLE READ` snapshot; concurrent writes between snapshots may
+appear as diffs.
+
+### Head-to-head with archived data-diff
+
+`datafold/data-diff` v0.11.2 on the same differing 50M tables and host:
+
+```bash
+data-diff postgresql://postgres:pg@localhost:5432/postgres big_src \
+  'mysql://root:mysql@127.0.0.1:3306/testdb' big_my_dst \
+  --key-columns id --columns '%' --no-tracking --json --threads 8
+```
+
+For cross-database comparisons data-diff selects `hashdiff` automatically
+(`joindiff` uses a server-side join and is same-database only).
+
+| Tool / configuration | Wall time | Peak RSS |
+| --- | ---: | ---: |
+| DbChunk `strict`, 8 workers | 115.3 s | 234 MiB |
+| data-diff `hashdiff`, `--threads 8` | 1219.3 s (20:19) | 263 MiB |
+
+Both reported the same 50,510 affected rows (data-diff JSON emits 100,510
+lines: 50,000 updated rows as `-`/`+` pairs plus 500 removed and 10 added).
+DbChunk is ~10.6× faster on this cross-dialect 50M workload.
+
 ## Memory
 
 - Per worker: one `RecordBatch` from each side plus a buffer of at most
