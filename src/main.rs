@@ -57,10 +57,21 @@ enum Commands {
         #[arg(long, default_value_t = 1024)]
         channel_capacity: usize,
     },
-    /// Run the MCP server
+    /// Run the MCP server (JSON-RPC over HTTP POST /mcp)
     Mcp {
         #[arg(long, default_value_t = 8765)]
         port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: std::net::IpAddr,
+        /// YAML file with named connections (defaults to $DBCHUNK_MCP_CONNECTIONS)
+        #[arg(long)]
+        connections: Option<PathBuf>,
+        /// Append JSONL audit records to this file (defaults to $DBCHUNK_MCP_AUDIT_LOG)
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+        /// Maximum requests per client per minute; 0 disables rate limiting
+        #[arg(long, default_value_t = 120)]
+        rate_limit: u32,
     },
 }
 
@@ -165,7 +176,39 @@ async fn main() -> Result<()> {
             write_report(report.as_deref(), &outcome, report_format.as_deref())?;
             println!("{}", outcome.progress.diffs_total);
         }
-        Commands::Mcp { .. } => anyhow::bail!("mcp is not implemented yet"),
+        Commands::Mcp {
+            port,
+            bind,
+            connections,
+            audit_log,
+            rate_limit,
+        } => {
+            let connections = match connections {
+                Some(path) => dbchunk::mcp::load_connections(&path)?,
+                None => match std::env::var("DBCHUNK_MCP_CONNECTIONS") {
+                    Ok(path) if !path.trim().is_empty() => {
+                        dbchunk::mcp::load_connections(Path::new(&path))?
+                    }
+                    _ => Vec::new(),
+                },
+            };
+            let audit_log = audit_log.or_else(|| {
+                std::env::var("DBCHUNK_MCP_AUDIT_LOG")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            });
+            let config = dbchunk::mcp::McpConfig {
+                bind,
+                port,
+                connections,
+                audit_log,
+                rate_limit_per_min: rate_limit,
+            };
+            let server = dbchunk::mcp::serve(config).await?;
+            eprintln!("dbchunk MCP server listening on {}", server.endpoint());
+            server.wait().await;
+        }
     }
     Ok(())
 }

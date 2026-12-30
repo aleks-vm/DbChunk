@@ -239,6 +239,29 @@ pub struct JobOutcome {
     pub written: u64,
 }
 
+/// Shared handles for callers (MCP server / UI) that need live progress and
+/// cooperative cancellation of a running job.
+#[derive(Clone)]
+pub struct JobRuntime {
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub progress: Arc<Mutex<Progress>>,
+}
+
+impl JobRuntime {
+    pub fn new() -> Self {
+        Self {
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress: Arc::new(Mutex::new(Progress::default())),
+        }
+    }
+}
+
+impl Default for JobRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Run (or resume) a comparison job writing diffs to `output`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_with_plan(
@@ -248,6 +271,30 @@ pub async fn run_with_plan(
     cp_path: Option<PathBuf>,
     channel_capacity: usize,
     resume: Option<Checkpoint>,
+) -> Result<JobOutcome> {
+    run_with_plan_runtime(
+        plan,
+        prepared,
+        output,
+        cp_path,
+        channel_capacity,
+        resume,
+        None,
+    )
+    .await
+}
+
+/// Same as [`run_with_plan`], optionally sharing progress/cancel handles with
+/// an external controller.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_plan_runtime(
+    plan: Plan,
+    prepared: Prepared,
+    output: &Path,
+    cp_path: Option<PathBuf>,
+    channel_capacity: usize,
+    resume: Option<Checkpoint>,
+    runtime: Option<JobRuntime>,
 ) -> Result<JobOutcome> {
     let partitions = match &resume {
         Some(cp) => cp.from_partitions(),
@@ -299,7 +346,7 @@ pub async fn run_with_plan(
         Checkpoint::write_atomic(path, &checkpoint)?;
     }
 
-    let progress = if append {
+    let initial_progress = if append {
         let mut p = Progress::from_checkpoint(&checkpoint);
         // Rebuild the per-type/per-column diff breakdown from the retained
         // output of finished partitions (the checkpoint only stores counts).
@@ -318,7 +365,15 @@ pub async fn run_with_plan(
     } else {
         Progress::new(checkpoint.partitions.len())
     };
-    let progress = Arc::new(Mutex::new(progress));
+    let progress = match &runtime {
+        Some(rt) => {
+            let mut p = rt.progress.lock().await;
+            *p = initial_progress;
+            drop(p);
+            rt.progress.clone()
+        }
+        None => Arc::new(Mutex::new(initial_progress)),
+    };
     {
         let mut p = progress.lock().await;
         p.job_id = Some(job_id);
@@ -329,9 +384,9 @@ pub async fn run_with_plan(
     }
     let checkpoint = Arc::new(Mutex::new(checkpoint));
 
-    let ctx = Arc::new(JobContext::new(
+    let mut ctx = JobContext::new(
         job_id,
-        plan.plan_hash(),
+        plan_hash.clone(),
         prepared.source.clone(),
         prepared.target.clone(),
         prepared.source_table.clone(),
@@ -343,7 +398,11 @@ pub async fn run_with_plan(
         plan.batch_size,
         plan.parallelism,
         plan.max_group_size,
-    ));
+    );
+    if let Some(rt) = &runtime {
+        ctx.cancel = rt.cancel.clone();
+    }
+    let ctx = Arc::new(ctx);
 
     let (tx, rx) = mpsc::channel(channel_capacity.max(1));
     let writer = spawn_jsonl_writer(output.to_path_buf(), append, rx);

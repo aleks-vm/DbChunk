@@ -36,6 +36,7 @@ async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 rust_decimal = { version = "1", features = ["serde"] }
 hex = "0.4"
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio"] }
 
 [dev-dependencies]
 tempfile = "3"
