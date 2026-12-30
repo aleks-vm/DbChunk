@@ -326,20 +326,21 @@ Dockerfile              Multi-stage non-root runtime image
 docker-compose.yml      PostgreSQL 16 + MariaDB 11.4 fixtures + optional MCP service
 ```
 
-## UI status
+## UI
 
-An optional Tauri v2 desktop UI scaffold lives under `ui/`: static HTML/CSS/JS
-in `ui/web` (no Node/Python build step) talking JSON-RPC 2.0 to a running
+An optional Tauri v2 desktop UI lives under `ui/`: static HTML/CSS/JS in
+`ui/web` (no Node/Python build step) talking JSON-RPC 2.0 to a running
 `dbchunk mcp` server through a small Rust command in `ui/src-tauri`. It covers
 plan load/save/reset, server check, redacted connection listing, async
 comparison with polling/progress/warnings/errors, cancellation, paged and
 filtered diffs with `explain_diff`, and report generation. See
 [ui/README.md](ui/README.md) for build prerequisites and usage.
 
-The Tauri shell is not compiled in this repository's development environment
-because the host lacks the required `webkit2gtk`/GTK3 system libraries and
-`tauri-cli`; it is documented as an unverified scaffold. All UI functionality
-is also available through the CLI and the MCP server directly; see
+The Tauri shell (Tauri 2.13.1, locked in `ui/src-tauri/Cargo.lock`) is built,
+linted and unit-tested in the `ui` CI job, and has been verified locally with
+the native window on Linux/X11 plus a headless-browser end-to-end pass over
+both the `fetch` and Tauri `invoke` transports. All UI functionality is also
+available through the CLI and the MCP server directly; see
 [docs/mcp.md](docs/mcp.md) for the API.
 
 ## License

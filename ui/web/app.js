@@ -431,6 +431,7 @@ parallelism: 4
     state.diffRequest += 1;
     clearExplain();
     resetDiffView();
+    $("reportPreview").textContent = "No report generated yet.";
     setRunning(true);
     $("cancelBtn").disabled = true;
     updateBadge("starting");

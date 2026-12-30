@@ -18,9 +18,11 @@ ui/
     app.js                 JSON-RPC 2.0 client and UI state machine
   src-tauri/               Tauri v2 shell (independent Cargo project)
     Cargo.toml
+    Cargo.lock
     build.rs
     tauri.conf.json
     capabilities/default.json
+    icons/                 App icons (32/128/256/512 px PNG)
     src/main.rs            `mcp_request` Tauri command (std::net HTTP client)
 ```
 
@@ -85,10 +87,12 @@ in `tauri.conf.json` (`bundle.active: false`) for now.
 
 ### Transport and browser fallback
 
-`src-tauri/src/main.rs` exposes a single Tauri command, `mcp_request`, which
-sends an HTTP/1.1 `POST` with `std::net::TcpStream` and decodes plain or chunked
-responses. It supports `http://` endpoints only (no TLS); keep the MCP server
-on loopback. The command never logs request bodies.
+`src-tauri/src/main.rs` exposes a single async Tauri command, `mcp_request`,
+which runs an HTTP/1.1 `POST` on a blocking worker thread with
+`std::net::TcpStream` and decodes plain or chunked responses. It validates the
+endpoint URL, caps responses at 64 MiB and supports `http://` endpoints only
+(no TLS); keep the MCP server on loopback. The command never logs request
+bodies.
 
 When the page is opened outside Tauri (for example from a static file server),
 `app.js` falls back to `fetch`. The MCP server does not send CORS headers, so
@@ -109,10 +113,22 @@ browser CORS.
 ## Verification status
 
 The MCP backend used by this UI is covered by the integration tests in
-`tests/mcp.rs` and `tests/report.rs`. The Tauri shell itself was **not compiled
-or run** in the development environment used for this repository because the
-host lacks the `webkit2gtk`/GTK3 system libraries and `tauri-cli`. Treat
-`ui/src-tauri` as an unverified scaffold: build it on a machine with the Tauri
-system dependencies installed, and report any build issues. The frontend assets
-have no build step and are checked for JavaScript syntax where a runtime is
-available.
+`tests/mcp.rs` and `tests/report.rs`.
+
+The Tauri shell is compiled and tested in CI (`.github/workflows/ci.yml`, job
+`ui`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test --locked` and `cargo build --locked` for `ui/src-tauri`. The shell
+has also been verified locally against Tauri 2.13.1:
+
+- `src/main.rs` unit tests cover URL validation, chunked decoding, HTTP status
+  handling and request framing (6 tests).
+- The native binary launches and opens the `DbChunk` window on Linux/X11.
+- A headless-Chrome end-to-end pass exercised both the `fetch` fallback and the
+  `window.__TAURI__.core.invoke` (`mcp_request`) path against a live
+  `dbchunk mcp` server with the PostgreSQL/MariaDB fixtures: server check,
+  redacted connections, comparison of 102 differences, diff paging and
+  filtering, `explain_diff`, Markdown report generation, plan reset and invalid
+  plan errors.
+
+The frontend assets have no build step. Run `node --check ui/web/app.js` (or
+open the page in a browser) after editing them.

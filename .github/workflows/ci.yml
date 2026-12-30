@@ -80,3 +80,39 @@ jobs:
 
       - name: Validate Compose configuration
         run: docker compose config --quiet
+
+  ui:
+    name: Tauri UI shell (fmt, clippy, test, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri -> target
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path ui/src-tauri/Cargo.toml -- --check
+
+      - name: Clippy (all targets, warnings denied)
+        run: cargo clippy --manifest-path ui/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Test and build
+        run: |
+          cargo test --manifest-path ui/src-tauri/Cargo.toml --locked
+          cargo build --manifest-path ui/src-tauri/Cargo.toml --locked
