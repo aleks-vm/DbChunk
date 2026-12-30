@@ -56,7 +56,15 @@ impl Partitioner {
 
         let mut partitions = match strategy {
             PartitionStrategy::None => vec![Partition::inclusive(0, min.clone(), max.clone())],
-            PartitionStrategy::Ranges => plan_ranges(&min, &max, boundaries)?,
+            PartitionStrategy::Ranges => {
+                if boundaries.len() < 2 {
+                    return Err(SourceError::Config(
+                        "ranges strategy requires at least 2 boundaries".into(),
+                    ));
+                }
+                let normalized = normalize_boundaries(boundaries, &min)?;
+                plan_ranges(&min, &max, &normalized)?
+            }
             PartitionStrategy::Auto => {
                 let mut parts = equal_partitions(&min, &max, count.max(1))?;
                 // For non-numeric keys equal_partitions falls back to a single
@@ -109,6 +117,37 @@ fn max_key(a: &KeyValue, b: &KeyValue) -> KeyValue {
         b.clone()
     } else {
         a.clone()
+    }
+}
+
+/// Plan boundaries are deserialized from YAML without key-column context, so
+/// strings can represent integer/timestamp/bytes boundaries. Convert them to
+/// the key column's concrete type using the discovered `min` key value and
+/// reject mismatched boundary types early.
+fn normalize_boundaries(
+    boundaries: &[KeyValue],
+    like: &KeyValue,
+) -> Result<Vec<KeyValue>, SourceError> {
+    boundaries
+        .iter()
+        .map(|boundary| normalize_boundary(boundary, like))
+        .collect()
+}
+
+fn normalize_boundary(boundary: &KeyValue, like: &KeyValue) -> Result<KeyValue, SourceError> {
+    match (boundary, like) {
+        (KeyValue::Int(v), KeyValue::Int(_)) => Ok(KeyValue::Int(*v)),
+        (KeyValue::String(s), KeyValue::String(_)) => Ok(KeyValue::String(s.clone())),
+        (KeyValue::Timestamp(v), KeyValue::Timestamp(_)) => Ok(KeyValue::Timestamp(*v)),
+        (KeyValue::Bytes(v), KeyValue::Bytes(_)) => Ok(KeyValue::Bytes(v.clone())),
+        (KeyValue::String(s), KeyValue::Int(_))
+        | (KeyValue::String(s), KeyValue::Timestamp(_))
+        | (KeyValue::String(s), KeyValue::Bytes(_)) => {
+            KeyValue::parse_boundary(s, like).map_err(SourceError::Config)
+        }
+        _ => Err(SourceError::Config(format!(
+            "partition boundary {boundary} does not match the key column type"
+        ))),
     }
 }
 

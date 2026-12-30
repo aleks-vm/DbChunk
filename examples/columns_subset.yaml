@@ -1,0 +1,21 @@
+# Compare only a subset of columns. Key columns are always streamed for the
+# merge-join even when they are not part of `columns`.
+source:
+  dsn: postgresql://postgres:pg@localhost:5432/postgres
+  table: t1
+
+target:
+  dsn: postgresql://postgres:pg@localhost:5432/postgres
+  table: t2
+
+key: [id]
+columns: [amount]
+mode: strict
+
+partitioning:
+  strategy: auto
+  count: 4
+  boundaries: []
+
+batch_size: 2000
+parallelism: 2

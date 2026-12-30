@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::diff::DiffRecord;
 use crate::engine::{self, JobRuntime};
 use crate::output::report::{Report, ReportFormat};
-use crate::plan::Plan;
+use crate::plan::{Mode, Plan};
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -961,6 +961,11 @@ async fn tool_compare(state: &AppState, args: &JsonValue) -> Result<JsonValue, S
         }
     };
     plan.validate().map_err(|e| format!("invalid plan: {e}"))?;
+    if plan.mode == Mode::Precheck {
+        return Err(
+            "plan mode `precheck` is not supported by the MCP `compare` tool; use `fast` or `strict` in plans, or run the CLI `precheck` command".to_string(),
+        );
+    }
 
     // Register DSNs as secrets so they can never surface in errors or audit.
     {

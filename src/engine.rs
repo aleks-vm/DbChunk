@@ -150,6 +150,14 @@ pub async fn prepare(plan: &Plan) -> Result<Prepared> {
         }
     }
 
+    if plan.allow_null_key {
+        let msg = "allow_null_key is enabled: the pre-flight NULL-key check was skipped, but \
+                   range predicates and SQL key ordering still exclude rows whose key contains NULL"
+            .to_string();
+        warn!("{msg}");
+        warnings.push(msg);
+    }
+
     if !src.cursor_supported() {
         let msg = format!(
             "source {:?}: streaming cursor is not supported by the configured driver mode; \

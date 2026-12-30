@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DbChunk</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">DC</span>
+        <div>
+          <h1>DbChunk</h1>
+          <p>Deterministic streaming table comparator</p>
+        </div>
+      </div>
+      <div class="endpoint-bar">
+        <label for="endpoint">MCP endpoint</label>
+        <input id="endpoint" type="text" value="http://127.0.0.1:8765/mcp" spellcheck="false" />
+        <button id="pingBtn" class="secondary">Check server</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner" role="status" aria-live="polite">
+      Connect to a local <code>dbchunk mcp</code> server to start.
+    </div>
+
+    <main class="layout">
+      <section class="panel plan-panel">
+        <div class="panel-head">
+          <h2>Comparison plan</h2>
+          <div class="button-row">
+            <label class="button secondary file-button">
+              Load file
+              <input id="planFile" type="file" accept=".yaml,.yml,.json,.txt" hidden />
+            </label>
+            <button id="savePlanBtn" class="secondary">Save file</button>
+            <button id="resetPlanBtn" class="secondary">Reset template</button>
+          </div>
+        </div>
+        <p class="hint">
+          The plan is sent inline to the MCP <code>compare</code> tool. Credentials
+          are redacted by the server in audit logs and error messages.
+        </p>
+        <textarea id="plan" spellcheck="false" aria-label="Plan YAML"></textarea>
+
+        <h3>Job options</h3>
+        <div class="form-grid">
+          <label>
+            Diff output (optional)
+            <input id="output" type="text" placeholder="auto: temp dir / dbchunk-mcp / &lt;job_id&gt;.jsonl" />
+          </label>
+          <label>
+            Checkpoint dir (optional)
+            <input id="checkpoint" type="text" placeholder="e.g. ./checkpoints" />
+          </label>
+          <label>
+            Report path (optional)
+            <input id="report" type="text" placeholder="e.g. ./report.html" />
+          </label>
+        </div>
+        <div class="button-row primary-row">
+          <button id="compareBtn" class="primary">Run comparison</button>
+          <button id="cancelBtn" class="danger" disabled>Cancel job</button>
+        </div>
+
+        <div class="connections-box">
+          <div class="panel-head">
+            <h3>Configured connections</h3>
+            <button id="refreshConnectionsBtn" class="secondary small">Refresh</button>
+          </div>
+          <div id="connections" class="connections">Not loaded yet.</div>
+        </div>
+      </section>
+
+      <section class="panel workspace">
+        <div class="panel-head">
+          <h2>Job status</h2>
+          <span id="jobBadge" class="badge muted">no job</span>
+        </div>
+        <div class="status-grid">
+          <div><span class="label">Job ID</span><span id="jobId" class="value mono">—</span></div>
+          <div><span class="label">Status</span><span id="jobStatus" class="value">—</span></div>
+          <div><span class="label">Source / target</span><span id="jobTables" class="value">—</span></div>
+          <div><span class="label">Plan hash</span><span id="jobHash" class="value mono truncate">—</span></div>
+          <div><span class="label">Diffs</span><span id="jobDiffs" class="value">0</span></div>
+          <div><span class="label">Rows (source / target)</span><span id="jobRows" class="value">0 / 0</span></div>
+          <div><span class="label">Matched rows</span><span id="jobMatched" class="value">0</span></div>
+          <div><span class="label">Partitions</span><span id="jobPartitions" class="value">—</span></div>
+        </div>
+        <div class="progress-wrap">
+          <div class="progress-track"><div id="progressBar" class="progress-bar"></div></div>
+          <span id="progressText" class="mono">0%</span>
+        </div>
+        <div id="jobError" class="error-box hidden"></div>
+        <details id="warningsBox" class="warnings hidden">
+          <summary>Warnings (<span id="warningsCount">0</span>)</summary>
+          <ul id="warningsList"></ul>
+        </details>
+
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="diffs" role="tab">Differences</button>
+          <button class="tab" data-tab="report" role="tab">Report</button>
+          <button class="tab" data-tab="explain" role="tab">Explain</button>
+        </div>
+
+        <div id="tab-diffs" class="tab-panel active">
+          <div class="filter-bar">
+            <label>
+              Type
+              <select id="diffType">
+                <option value="">Any</option>
+                <option value="changed">changed</option>
+                <option value="missing_right">missing_right</option>
+                <option value="missing_left">missing_left</option>
+                <option value="duplicate_mismatch">duplicate_mismatch</option>
+                <option value="type_mismatch">type_mismatch</option>
+              </select>
+            </label>
+            <label>
+              Column
+              <input id="diffColumn" type="text" placeholder="any" />
+            </label>
+            <label>
+              Limit
+              <input id="diffLimit" type="number" min="1" max="1000" value="100" />
+            </label>
+            <button id="loadDiffsBtn" class="secondary">Load differences</button>
+          </div>
+          <div class="table-head-row">
+            <div class="table-meta" id="diffMeta">Run a comparison to load diff records.</div>
+            <div class="pager">
+              <button id="diffPrevBtn" class="secondary small" disabled>Previous</button>
+              <button id="diffNextBtn" class="secondary small" disabled>Next</button>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table id="diffTable">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Type</th>
+                  <th>Partition</th>
+                  <th>Key</th>
+                  <th>Column</th>
+                  <th>Source</th>
+                  <th>Target</th>
+                  <th>Explanation</th>
+                </tr>
+              </thead>
+              <tbody id="diffBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="tab-report" class="tab-panel">
+          <div class="filter-bar">
+            <label>
+              Format
+              <select id="reportFormat">
+                <option value="markdown">markdown</option>
+                <option value="json">json</option>
+                <option value="html">html</option>
+              </select>
+            </label>
+            <label class="grow">
+              Output path (optional)
+              <input id="reportOutput" type="text" placeholder="e.g. ./report.md" />
+            </label>
+            <button id="generateReportBtn" class="secondary">Generate report</button>
+          </div>
+          <pre id="reportPreview" class="preview">No report generated yet.</pre>
+        </div>
+
+        <div id="tab-explain" class="tab-panel">
+          <div class="explain-box">
+            <p class="hint">Select a row in the Differences tab to see the full explanation and record JSON.</p>
+            <h4 id="explainTitle">No diff selected</h4>
+            <p id="explainText" class="explain-text"></p>
+            <pre id="explainJson" class="preview"></pre>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script src="app.js"></script>
+  </body>
+</html>

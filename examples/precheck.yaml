@@ -1,0 +1,21 @@
+# Whole-table precheck: one COUNT + aggregate hash per side and no row
+# streaming for same-dialect sources. Output is a single JSON object on stdout:
+#   {"identical":true,"result":"match"}
+# Run with `dbchunk precheck --config examples/precheck.yaml` or
+# `dbchunk compare --config examples/precheck.yaml`.
+source:
+  dsn: postgresql://postgres:pg@localhost:5432/postgres
+  table: t1
+
+target:
+  dsn: postgresql://postgres:pg@localhost:5432/postgres
+  table: t_ident
+
+key: [id]
+columns: "*"
+mode: precheck
+
+partitioning:
+  strategy: none
+  count: 1
+  boundaries: []

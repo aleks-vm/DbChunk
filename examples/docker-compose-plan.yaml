@@ -1,0 +1,24 @@
+# Plan using Docker Compose service hostnames (`postgres`, `mariadb`).
+# From the repository host:
+#   docker compose --profile tools run --rm dbchunk \
+#     compare --config /plans/docker-compose-plan.yaml --output /data/diffs.jsonl
+# Expected diff count: 102.
+source:
+  dsn: postgresql://postgres:pg@postgres:5432/postgres
+  table: t1
+
+target:
+  dsn: mysql://root:mysql@mariadb:3306/testdb
+  table: my_t2
+
+key: [id]
+columns: "*"
+mode: strict
+
+partitioning:
+  strategy: auto
+  count: 4
+  boundaries: []
+
+batch_size: 1000
+parallelism: 2

@@ -1,0 +1,10 @@
+# Connections for the `dbchunk` service in docker-compose.yml. Hostnames are
+# Docker Compose service names, reachable inside the Compose network.
+connections:
+  - name: compose-postgres
+    dsn: postgresql://postgres:pg@postgres:5432/postgres
+    description: PostgreSQL fixture database (docker compose)
+
+  - name: compose-mariadb
+    dsn: mysql://root:mysql@mariadb:3306/testdb
+    description: MariaDB fixture database (docker compose)

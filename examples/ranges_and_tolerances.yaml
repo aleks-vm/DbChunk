@@ -1,0 +1,39 @@
+# Explicit key ranges, an explicit column list and custom tolerances.
+#
+# Boundaries are strictly increasing key values in the key column's type.
+# Partitions are [from, to) except the final partition which includes its upper
+# bound. Here the source/target keys span 1..=10000, so the ranges are:
+#   [1, 1001), [1001, 5001), [5001, 10000]  (the 10001 boundary is above max).
+source:
+  dsn: postgresql://postgres:pg@localhost:5432/postgres
+  schema: public
+  table: t1
+
+target:
+  dsn: postgresql://postgres:pg@localhost:5432/postgres
+  schema: public
+  table: t2
+
+key: [id]
+columns: [name, amount, f]
+mode: strict
+
+tolerances:
+  # Decimal values are rescaled to decimal_scale digits before comparison.
+  decimal_scale: 2
+  # Floats match when |a-b| <= max(float_abs, float_rel * max(|a|,|b|)).
+  float_abs: 1e-6
+  float_rel: 1e-9
+  timestamp_tz: UTC
+  string_trim: true
+  null_equals_empty: false
+
+partitioning:
+  strategy: ranges
+  count: 3
+  boundaries: [1, 1001, 5001, 10001]
+
+batch_size: 1000
+parallelism: 2
+max_group_size: 10000
+allow_null_key: false

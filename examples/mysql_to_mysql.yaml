@@ -1,0 +1,21 @@
+# Native MySQL/MariaDB comparison (`mariadb://` is accepted as an alias for
+# `mysql://`). Both tables live in the `testdb` schema created by the fixtures.
+source:
+  dsn: mysql://root:mysql@127.0.0.1:3306/testdb
+  table: my_t1
+
+target:
+  dsn: mariadb://root:mysql@127.0.0.1:3306/testdb
+  table: my_t2
+
+key: [id]
+columns: "*"
+mode: strict
+
+partitioning:
+  strategy: auto
+  count: 8
+  boundaries: []
+
+batch_size: 5000
+parallelism: 4

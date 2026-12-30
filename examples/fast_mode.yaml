@@ -1,0 +1,26 @@
+# Fast mode: identical tables are skipped partition-by-partition via COUNT +
+# aggregate hash. Mismatching partitions automatically fall back to the full
+# streaming merge-join (strict comparison). Hashes are never used for the final
+# verdict on a mismatching partition.
+#
+# Use `dbchunk compare --config examples/fast_mode.yaml` or
+# `dbchunk precheck --config examples/fast_mode.yaml` for the whole-table check.
+source:
+  dsn: postgresql://postgres:pg@localhost:5432/postgres
+  table: t1
+
+target:
+  dsn: postgresql://postgres:pg@localhost:5432/postgres
+  table: t_ident
+
+key: [id]
+columns: "*"
+mode: fast
+
+partitioning:
+  strategy: auto
+  count: 8
+  boundaries: []
+
+batch_size: 5000
+parallelism: 4

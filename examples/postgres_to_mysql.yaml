@@ -1,0 +1,23 @@
+# PostgreSQL -> MySQL/MariaDB comparison using the shared test fixtures.
+# PostgreSQL fixture `t1` and MariaDB fixture `my_t2` differ by exactly 102 rows
+# (100 changed amounts, 1 row missing on each side).
+source:
+  dsn: postgresql://postgres:pg@localhost:5432/postgres
+  schema: public
+  table: t1
+
+target:
+  dsn: mysql://root:mysql@127.0.0.1:3306/testdb
+  table: my_t2
+
+key: [id]
+columns: "*"
+mode: strict
+
+partitioning:
+  strategy: auto
+  count: 4
+  boundaries: []
+
+batch_size: 1000
+parallelism: 2

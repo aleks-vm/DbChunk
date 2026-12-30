@@ -1,13 +1,88 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::diff::KeyValue;
 use crate::plan::Partition;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Type-preserving serialization for key values in checkpoints. The compact
+/// untagged representation used in diff JSON cannot distinguish timestamps
+/// from strings when reading a checkpoint back, so partition bounds use an
+/// explicitly tagged form instead.
+mod key_serde {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum TaggedKey {
+        Int(i64),
+        String(String),
+        Timestamp(DateTime<Utc>),
+        Bytes(Vec<u8>),
+    }
+
+    impl From<&KeyValue> for TaggedKey {
+        fn from(value: &KeyValue) -> Self {
+            match value {
+                KeyValue::Int(v) => Self::Int(*v),
+                KeyValue::String(v) => Self::String(v.clone()),
+                KeyValue::Timestamp(v) => Self::Timestamp(*v),
+                KeyValue::Bytes(v) => Self::Bytes(v.clone()),
+            }
+        }
+    }
+
+    impl From<TaggedKey> for KeyValue {
+        fn from(value: TaggedKey) -> Self {
+            match value {
+                TaggedKey::Int(v) => Self::Int(v),
+                TaggedKey::String(v) => Self::String(v),
+                TaggedKey::Timestamp(v) => Self::Timestamp(v),
+                TaggedKey::Bytes(v) => Self::Bytes(v),
+            }
+        }
+    }
+
+    pub fn serialize<S>(value: &KeyValue, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        TaggedKey::from(value).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<KeyValue, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(TaggedKey::deserialize(deserializer)?.into())
+    }
+
+    pub mod opt {
+        use super::*;
+
+        pub fn serialize<S>(value: &Option<KeyValue>, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            match value {
+                Some(v) => TaggedKey::from(v).serialize(serializer),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<KeyValue>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            Ok(Option::<TaggedKey>::deserialize(deserializer)?.map(Into::into))
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,7 +97,9 @@ pub enum PartitionStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PartitionState {
     pub id: u32,
+    #[serde(with = "key_serde")]
     pub from: KeyValue,
+    #[serde(with = "key_serde")]
     pub to: KeyValue,
     #[serde(default)]
     pub inclusive_to: bool,
@@ -31,7 +108,11 @@ pub struct PartitionState {
     pub diffs: u64,
     #[serde(default)]
     pub matched: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "key_serde::opt"
+    )]
     pub last_key: Option<KeyValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -256,5 +337,32 @@ mod tests {
         let after = std::fs::read(&path).unwrap();
         assert_eq!(before, after);
         assert_eq!(Checkpoint::read(&path).unwrap(), cp);
+    }
+
+    #[test]
+    fn checkpoint_preserves_timestamp_and_bytes_key_types() {
+        use chrono::TimeZone;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint.json");
+        let ts = Utc.with_ymd_and_hms(2024, 1, 2, 3, 4, 5).unwrap();
+        let parts = vec![
+            Partition::new(0, KeyValue::Timestamp(ts), KeyValue::Timestamp(ts)),
+            Partition::new(1, KeyValue::Bytes(vec![1, 2]), KeyValue::Bytes(vec![3, 4])),
+        ];
+        let mut cp = Checkpoint::new(Uuid::new_v4(), "hash", &parts);
+        cp.mark_done(0, 1, Some(KeyValue::Timestamp(ts)));
+        cp.mark_done(1, 2, Some(KeyValue::Bytes(vec![9])));
+        Checkpoint::write_atomic(&path, &cp).unwrap();
+        let loaded = Checkpoint::read(&path).unwrap();
+        assert_eq!(loaded, cp);
+        assert!(matches!(
+            loaded.partition(0).unwrap().from,
+            KeyValue::Timestamp(_)
+        ));
+        assert!(matches!(
+            loaded.partition(1).unwrap().last_key,
+            Some(KeyValue::Bytes(_))
+        ));
     }
 }

@@ -198,6 +198,62 @@ async fn skew_is_rebalanced_by_quantiles() {
 }
 
 #[tokio::test]
+async fn timestamp_string_boundaries_are_normalized() {
+    let pool = sqlx::PgPool::connect(&common::database_url())
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS ts_keys; \
+         CREATE TABLE ts_keys (id integer NOT NULL, ts timestamptz NOT NULL, v text); \
+         INSERT INTO ts_keys (id, ts, v) VALUES \
+           (1, '2024-01-01T00:00:00Z', 'a'), \
+           (2, '2024-01-02T00:00:00Z', 'b'), \
+           (3, '2024-01-03T00:00:00Z', 'c'), \
+           (4, '2024-01-04T00:00:00Z', 'd'), \
+           (5, '2024-01-05T00:00:00Z', 'e');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let src = PgSource::from_pool(pool);
+    let table = TableRef::new("ts_keys", None);
+    let k = vec!["ts".to_string()];
+    // Boundaries arrive as strings when parsed from a YAML plan.
+    let boundaries = vec![
+        KeyValue::String("2024-01-01T00:00:00Z".into()),
+        KeyValue::String("2024-01-03T00:00:00Z".into()),
+        KeyValue::String("2024-01-05T00:00:00Z".into()),
+    ];
+    let parts = Partitioner::plan(
+        &src,
+        &src,
+        &table,
+        &table,
+        &k,
+        PartitionStrategy::Ranges,
+        0,
+        &boundaries,
+    )
+    .await
+    .unwrap();
+    // Boundaries [min, mid, max] produce [min, mid), [mid, max) and the
+    // degenerate inclusive [max, max] partition that captures the max key.
+    assert_eq!(parts.len(), 3);
+    assert!(parts.iter().all(
+        |p| matches!(p.from, KeyValue::Timestamp(_)) && matches!(p.to, KeyValue::Timestamp(_))
+    ));
+    let mut counts = Vec::new();
+    for p in &parts {
+        counts.push(
+            src.count(&table, Some(&partition_range(p)), &k)
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(counts, vec![2, 2, 1]);
+}
+
+#[tokio::test]
 async fn empty_tables_give_no_partitions() {
     let pool = sqlx::PgPool::connect(&common::database_url())
         .await

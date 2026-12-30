@@ -199,6 +199,27 @@ fn bind_owned<'q>(
     }
 }
 
+/// Parse the textual forms PostgreSQL emits for `timestamptz`: RFC3339,
+/// `2024-01-01 00:00:00+00` (space + short offset), offsets with a colon or
+/// compact `+0000`, optional fractional seconds, and naive text as UTC.
+fn parse_timestamp_with_tz(s: &str) -> Option<DateTime<Utc>> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+        .ok()
+        .map(|naive| naive.and_utc())
+}
+
 fn parse_key_text(data_type: &str, s: &str) -> Result<KeyValue, SourceError> {
     if is_int_type(data_type) || data_type == "numeric" {
         return s
@@ -207,11 +228,8 @@ fn parse_key_text(data_type: &str, s: &str) -> Result<KeyValue, SourceError> {
             .map_err(|e| SourceError::Codec(format!("cannot parse integer key {s:?}: {e}")));
     }
     if data_type == "timestamp with time zone" {
-        if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-            return Ok(KeyValue::Timestamp(dt.with_timezone(&Utc)));
-        }
-        if let Ok(naive) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%:z") {
-            return Ok(KeyValue::Timestamp(naive.and_utc()));
+        if let Some(dt) = parse_timestamp_with_tz(s) {
+            return Ok(KeyValue::Timestamp(dt));
         }
     }
     if data_type == "timestamp without time zone" {
@@ -909,5 +927,32 @@ impl Source for PgSource {
             })
             .await?;
         Ok(count as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_postgres_timestamptz_text_forms() {
+        let expected = DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for text in [
+            "2024-01-01T00:00:00Z",
+            "2024-01-01 00:00:00+00",
+            "2024-01-01 00:00:00.000000+00",
+            "2024-01-01 00:00:00+00:00",
+            "2024-01-01 00:00:00+0000",
+            "2024-01-01 03:00:00+03",
+            "2024-01-01 00:00:00",
+        ] {
+            let parsed =
+                parse_timestamp_with_tz(text).unwrap_or_else(|| panic!("failed to parse {text:?}"));
+            assert_eq!(parsed, expected, "parsed {text:?}");
+        }
+        let kv = parse_key_text("timestamp with time zone", "2024-01-01 00:00:00+00").unwrap();
+        assert!(matches!(kv, KeyValue::Timestamp(_)));
     }
 }

@@ -1,0 +1,13 @@
+# Named connections exposed by the MCP server's list_connections tool.
+# Credentials stay on the server; list_connections and audit logs only ever
+# return/record redacted DSNs. This file is for local development fixtures —
+# restrict its permissions (chmod 600) or inject it from a secret manager in
+# production.
+connections:
+  - name: local-postgres
+    dsn: postgresql://postgres:pg@localhost:5432/postgres
+    description: Local PostgreSQL fixture database
+
+  - name: local-mariadb
+    dsn: mysql://root:mysql@127.0.0.1:3306/testdb
+    description: Local MariaDB/MySQL fixture database

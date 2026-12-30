@@ -1,0 +1,64 @@
+# Local development stack: PostgreSQL 16 + MariaDB 11.4 preloaded with the
+# dbchunk test fixtures, plus an opt-in dbchunk MCP server.
+#
+#   docker compose up -d                # databases only
+#   docker compose --profile mcp up -d  # databases + MCP server on :8765
+#   docker compose --profile tools run --rm dbchunk \
+#     compare --config /plans/docker-compose-plan.yaml --output /data/diffs.jsonl --report /data/report.md
+#
+# Then inspect the persisted data volume:
+#   docker compose --profile tools run --rm --entrypoint cat dbchunk /data/report.md
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: pg
+      POSTGRES_DB: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./tests/fixtures/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  mariadb:
+    image: mariadb:11.4
+    environment:
+      MARIADB_ROOT_PASSWORD: mysql
+      MARIADB_DATABASE: testdb
+    ports:
+      - "3306:3306"
+    volumes:
+      - ./tests/fixtures/mysql_init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mariadb-admin ping -h 127.0.0.1 -uroot -pmysql --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  dbchunk:
+    build: .
+    image: dbchunk:local
+    profiles: ["mcp", "tools"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mariadb:
+        condition: service_healthy
+    environment:
+      DBCHUNK_MCP_CONNECTIONS: /etc/dbchunk/connections.yaml
+      DBCHUNK_MCP_AUDIT_LOG: /data/audit.jsonl
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./examples:/plans:ro
+      - ./examples/mcp_connections.docker.yaml:/etc/dbchunk/connections.yaml:ro
+      - dbchunk-data:/data
+    command: ["mcp", "--bind", "0.0.0.0", "--port", "8765"]
+
+volumes:
+  dbchunk-data:

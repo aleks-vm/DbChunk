@@ -50,7 +50,7 @@ shown (including connection setup, partitioning and shutdown).
 | PostgreSQL → PostgreSQL, identical tables | fast | 171 ms | 0 diffs, all 8 partitions skipped by SQL hash |
 | PostgreSQL → MariaDB, identical tables | strict | 210 ms | 0 diffs |
 | PostgreSQL → MariaDB, identical tables | fast | 297 ms | 0 diffs, all 8 partitions skipped by portable hash |
-| PostgreSQL → PostgreSQL precheck | precheck | 193 ms | `{"result":"match","identical":true}` |
+| PostgreSQL → PostgreSQL precheck | precheck | 193 ms | `{"identical":true,"result":"match"}` |
 
 Observations:
 
